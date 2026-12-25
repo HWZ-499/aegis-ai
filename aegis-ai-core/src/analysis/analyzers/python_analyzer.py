@@ -16,8 +16,9 @@ from __future__ import annotations
 
 import ast
 import logging
+import warnings
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
@@ -36,6 +37,7 @@ class PythonAnalysisResult:
 
     findings: list[dict[str, Any]]
     issue: PythonAnalysisIssue | None = None
+    finding_ast_spans: tuple[tuple[int, int, int, int | None] | None, ...] = field(default=())
 
 
 # Tree-sitter 导入（Python 分析器也需要它来运行 TaintAnalyzer）
@@ -150,7 +152,9 @@ class PythonAnalyzer:
 
         # 1. Parse Python stdlib AST first so syntax errors are always classified accurately.
         try:
-            stdlib_tree = ast.parse(normalized_code)
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", SyntaxWarning)
+                stdlib_tree = ast.parse(normalized_code)
         except (SyntaxError, ValueError):
             return PythonAnalysisResult(findings=[], issue="parse_error")
 
@@ -161,7 +165,7 @@ class PythonAnalyzer:
         )
         context.extras["source"] = normalized_code
 
-        # 3. Build unified taint graph via Tree-sitter; never silently ignore degradation.
+        # 3. Build unified taint graph via Tree-sitter; never silently ignore parse errors or degradation.
         if self._ts_parser is None:
             if require_taint:
                 return PythonAnalysisResult(findings=[], issue="analysis_error")
@@ -169,10 +173,20 @@ class PythonAnalyzer:
             try:
                 from ..taint import TaintAnalyzer
 
-                taint_analyzer = TaintAnalyzer(language="python", initialize_parser=False)
                 ts_tree = self._ts_parser.parse(normalized_code.encode("utf-8"))
-                taint_analyzer.analyze_tree(ts_tree.root_node, str(file_path), normalized_code)
-                context.taint_graph = taint_analyzer.get_graph()
+                root_node = getattr(ts_tree, "root_node", None) if ts_tree is not None else None
+                if (
+                    root_node is None
+                    or getattr(root_node, "has_error", False)
+                    or getattr(root_node, "is_missing", False)
+                ):
+                    return PythonAnalysisResult(findings=[], issue="analysis_error")
+
+                taint_analyzer = TaintAnalyzer(language="python", initialize_parser=False)
+                taint_analyzer.analyze_tree(root_node, str(file_path), normalized_code, strict=True)
+                graph = taint_analyzer.get_graph()
+                graph._strict_errors = True
+                context.taint_graph = graph
                 context.dataflow_tracker = None
             except (
                 ImportError,
@@ -186,15 +200,40 @@ class PythonAnalyzer:
             ):
                 return PythonAnalysisResult(findings=[], issue="analysis_error")
 
-        # 4. Run rules; convert any rule failure into explicit analysis_error.
+        # 4. Run rules; capture AST node spans per finding and convert any rule failure into analysis_error.
+        finding_spans: list[tuple[int, int, int, int | None] | None] = []
         try:
-            for rule in self.rules:
-                rule.before_file(context)
-            for node in ast.walk(stdlib_tree):
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", SyntaxWarning)
                 for rule in self.rules:
-                    rule.visit(node, context)
-            for rule in self.rules:
-                rule.after_file(context)
+                    prev_count = len(context._findings)
+                    rule.before_file(context)
+                    finding_spans.extend([None] * (len(context._findings) - prev_count))
+                for node in ast.walk(stdlib_tree):
+                    node_lineno = getattr(node, "lineno", None)
+                    node_col = getattr(node, "col_offset", None)
+                    node_end_lineno = getattr(node, "end_lineno", None) or node_lineno
+                    node_end_col = getattr(node, "end_col_offset", None)
+                    node_span: tuple[int, int, int, int | None] | None = (
+                        (
+                            int(node_lineno),
+                            int(node_col),
+                            int(node_end_lineno),
+                            int(node_end_col) if node_end_col is not None else None,
+                        )
+                        if node_lineno is not None and node_col is not None and node_end_lineno is not None
+                        else None
+                    )
+                    for rule in self.rules:
+                        prev_count = len(context._findings)
+                        rule.visit(node, context)
+                        added = len(context._findings) - prev_count
+                        if added > 0:
+                            finding_spans.extend([node_span] * added)
+                for rule in self.rules:
+                    prev_count = len(context._findings)
+                    rule.after_file(context)
+                    finding_spans.extend([None] * (len(context._findings) - prev_count))
         except (
             RuntimeError,
             ValueError,
@@ -208,7 +247,11 @@ class PythonAnalyzer:
         ):
             return PythonAnalysisResult(findings=[], issue="analysis_error")
 
-        return PythonAnalysisResult(findings=context.findings, issue=None)
+        return PythonAnalysisResult(
+            findings=context.findings,
+            issue=None,
+            finding_ast_spans=tuple(finding_spans),
+        )
 
 
 __all__ = ["PythonAnalysisIssue", "PythonAnalysisResult", "PythonAnalyzer"]

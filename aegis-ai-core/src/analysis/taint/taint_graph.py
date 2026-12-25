@@ -266,6 +266,7 @@ class TaintGraph:
         """初始化空的污点图"""
         self._nodes: dict[str, TaintNode] = {}  # id -> node
         self._edges: dict[str, TaintEdge] = {}  # id -> edge
+        self._strict_errors: bool = False
 
         # 邻接表（用于路径查找）
         self._outgoing: dict[str, set[str]] = {}  # node_id -> set of edge_ids

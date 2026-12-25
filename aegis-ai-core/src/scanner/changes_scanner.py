@@ -26,6 +26,7 @@ from src.scanner.git_changes import (
     is_python_path,
     read_base_blob,
     read_worktree_regular_file,
+    verify_deleted_path_ancestors,
 )
 
 SCHEMA_VERSION = "1.0"
@@ -125,15 +126,10 @@ class _ContentFingerprinter:
             self._tokens.append(indexed)
             self._tokens_by_line[tok.start[0]].append(indexed)
 
-        tree = ast.parse(normalized)
-        line_bytes = [line.encode("utf-8") for line in self._lines]
-
-        def _byte_col_to_char_col(line_no: int, byte_col: int | None, *, default: int) -> int:
-            if byte_col is None:
-                return default
-            if 1 <= line_no <= len(line_bytes):
-                return len(line_bytes[line_no - 1][:byte_col].decode("utf-8", errors="ignore"))
-            return byte_col
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", SyntaxWarning)
+            tree = ast.parse(normalized)
+        self._line_bytes = [line.encode("utf-8") for line in self._lines]
 
         for node in ast.walk(tree):
             if isinstance(node, ast.stmt) and not hasattr(node, "body") and not hasattr(node, "cases"):
@@ -147,15 +143,31 @@ class _ContentFingerprinter:
                     self._simple_stmts.append(
                         _StatementSpan(
                             start_line=s_line,
-                            start_col=_byte_col_to_char_col(s_line, raw_start_col, default=0),
+                            start_col=self._byte_col_to_char_col(s_line, raw_start_col, default=0),
                             end_line=e_line,
-                            end_col=_byte_col_to_char_col(e_line, raw_end_col, default=1_000_000),
+                            end_col=self._byte_col_to_char_col(e_line, raw_end_col, default=1_000_000),
                         )
                     )
 
-    def key_for_location(self, line: int, column: int = 0) -> TokenKey:
+    def _byte_col_to_char_col(self, line_no: int, byte_col: int | None, *, default: int) -> int:
+        if byte_col is None:
+            return default
+        if 1 <= line_no <= len(self._line_bytes):
+            return len(self._line_bytes[line_no - 1][:byte_col].decode("utf-8", errors="ignore"))
+        return byte_col
+
+    def key_for_location(
+        self,
+        line: int,
+        column: int = 0,
+        ast_span: tuple[int, int, int, int | None] | None = None,
+    ) -> TokenKey:
         """Return an in-memory lexical token tuple for the hit statement or line."""
-        span = self._find_simple_statement(line, column)
+        lookup_col = column
+        if ast_span is not None and ast_span[0] == line:
+            lookup_col = self._byte_col_to_char_col(ast_span[0], ast_span[1], default=column)
+
+        span = self._find_simple_statement(line, lookup_col, has_explicit_col=(ast_span is not None or column > 0))
         if span is not None:
             selected = [
                 (tok.tok_type, tok.tok_string)
@@ -166,6 +178,17 @@ class _ContentFingerprinter:
             if selected:
                 return tuple(selected)
 
+        if ast_span is not None:
+            span_start = (ast_span[0], self._byte_col_to_char_col(ast_span[0], ast_span[1], default=0))
+            span_end = (ast_span[2], self._byte_col_to_char_col(ast_span[2], ast_span[3], default=1_000_000))
+            node_tokens = [
+                (tok.tok_type, tok.tok_string)
+                for tok in self._tokens
+                if span_start <= (tok.start_line, tok.start_col) and (tok.end_line, tok.end_col) <= span_end
+            ]
+            if node_tokens:
+                return tuple(node_tokens)
+
         line_tokens = [(tok.tok_type, tok.tok_string) for tok in self._tokens_by_line.get(line, ())]
         if line_tokens:
             return tuple(line_tokens)
@@ -174,11 +197,17 @@ class _ContentFingerprinter:
             return ((tokenize.STRING, self._lines[line - 1].strip()),)
         return ()
 
-    def _find_simple_statement(self, line: int, column: int) -> _StatementSpan | None:
+    def _find_simple_statement(
+        self,
+        line: int,
+        column: int,
+        *,
+        has_explicit_col: bool = False,
+    ) -> _StatementSpan | None:
         covering = [span for span in self._simple_stmts if span.start_line <= line <= span.end_line]
         if not covering:
             return None
-        if column > 0:
+        if has_explicit_col:
             col_matches = [
                 span
                 for span in covering
@@ -228,8 +257,9 @@ def _analyze_python_side(
 
         raw_col = finding.get("column", 0)
         column = raw_col if isinstance(raw_col, int) and not isinstance(raw_col, bool) and raw_col > 0 else 0
+        ast_span = outcome.finding_ast_spans[idx] if idx < len(outcome.finding_ast_spans) else None
 
-        key = fingerprinter.key_for_location(raw_line, column)
+        key = fingerprinter.key_for_location(raw_line, column, ast_span=ast_span)
         normalized.append(
             _NormalizedRawFinding(
                 rule_id=rule_id,
@@ -361,6 +391,12 @@ def _read_and_decode_left(repo_root: Path, entry: GitChangeEntry) -> tuple[str |
 
 def _read_and_decode_right(repo_root: Path, entry: GitChangeEntry) -> tuple[str | None, FileIssue | None]:
     if entry.change == "deleted":
+        try:
+            verify_deleted_path_ancestors(repo_root, entry.path)
+        except UnsupportedFileError:
+            return None, "unsupported_file"
+        except FileReadError:
+            return None, "read_error"
         return None, None
     if entry.worktree_mode is not None and entry.worktree_mode not in REGULAR_FILE_MODES:
         return None, "unsupported_file"

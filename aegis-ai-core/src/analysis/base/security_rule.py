@@ -94,10 +94,12 @@ class SecurityRule(ABC):
 def safe_find_paths(graph: Any, rule_id: str) -> list:
     """
     安全执行 graph.find_paths_to_sinks()，异常时记录日志并返回空列表。
-    供各 ast_rule 的 after_file 统一使用，避免散布的 try/except。
+    当调用方在严格分析模式（graph._strict_errors=True）下运行时，异常将向上透传。
     """
     try:
         return cast(list, graph.find_paths_to_sinks())
     except (RuntimeError, ValueError) as e:
+        if getattr(graph, "_strict_errors", False):
+            raise
         _rule_logger.debug("find_paths_to_sinks failed in rule %s: %s", rule_id, e)
         return []

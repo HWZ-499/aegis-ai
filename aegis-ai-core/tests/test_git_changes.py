@@ -152,3 +152,82 @@ def test_m1_rejects_unsafe_relative_paths(tmp_path: Path) -> None:
         read_worktree_regular_file(repo, "../outside.py")
     with pytest.raises(UnsupportedFileError):
         read_worktree_regular_file(repo, "/abs.py")
+
+
+def test_m1_g3_rejects_ambiguous_short_ref_even_when_git_warnings_disabled(tmp_path: Path) -> None:
+    repo = tmp_path / "ambig_repo"
+    start_sha = _init_repo(repo, {"app/settings.py": "mode = 'clean'\n"})
+    _git(repo, "branch", "qa-common-name")
+    (repo / "app/settings.py").write_bytes(b'password = "demo-review-123456"\n')
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "second commit")
+    tag_sha = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "tag", "qa-common-name")
+
+    # Explicit refs succeed.
+    branch_snap = collect_git_changes(repo, "refs/heads/qa-common-name")
+    assert branch_snap.base_commit == start_sha
+    assert [(e.path, e.change) for e in branch_snap.entries] == [("app/settings.py", "modified")]
+
+    tag_snap = collect_git_changes(repo, "refs/tags/qa-common-name")
+    assert tag_snap.base_commit == tag_sha
+    assert tag_snap.entries == ()
+
+    # Ambiguous short name is rejected.
+    with pytest.raises(GitCollectionError) as err:
+        collect_git_changes(repo, "qa-common-name")
+    assert err.value.code == "invalid_base"
+
+    # Must still reject even when core.warnAmbiguousRefs=false suppresses Git's stderr warning.
+    _git(repo, "config", "core.warnAmbiguousRefs", "false")
+    with pytest.raises(GitCollectionError) as silent_err:
+        collect_git_changes(repo, "qa-common-name")
+    assert silent_err.value.code == "invalid_base"
+
+    # Branch and tag pointing to the SAME commit are unambiguous and allowed.
+    _git(repo, "branch", "same-commit-ref")
+    _git(repo, "tag", "same-commit-ref")
+    same_snap = collect_git_changes(repo, "same-commit-ref")
+    assert same_snap.base_commit == tag_sha
+    assert same_snap.entries == ()
+
+
+def test_m1_g4_index_only_removal_with_identical_disk_file_is_no_changes(tmp_path: Path) -> None:
+    repo = tmp_path / "rm_cached_repo"
+    _init_repo(repo, {"app/settings.py": 'password = "demo-review-123456"\n'})
+    _git(repo, "rm", "--cached", "-q", "app/settings.py")
+
+    unchanged = collect_git_changes(repo, "HEAD")
+    assert unchanged.entries == ()
+
+    (repo / "app/settings.py").write_bytes(b"mode = 'clean'\n")
+    changed = collect_git_changes(repo, "HEAD")
+    assert [(e.path, e.change) for e in changed.entries] == [("app/settings.py", "modified")]
+
+
+def test_m1_g7_preserves_trailing_space_in_rev_parse_toplevel(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    repo = tmp_path / "repo_root"
+    repo.mkdir()
+    trailing_toplevel = f"{repo.resolve()} "
+
+    def fake_run_git(_repo_path: Path, _args: list[str], **_kwargs: object) -> subprocess.CompletedProcess[bytes]:
+        return subprocess.CompletedProcess(
+            ["git"],
+            0,
+            stdout=f"true\n{trailing_toplevel}\n".encode(),
+            stderr=b"",
+        )
+
+    observed_paths: list[str] = []
+
+    def fake_samefile(first: os.PathLike[str] | str, second: os.PathLike[str] | str) -> bool:
+        observed_paths.append(str(first))
+        return True
+
+    monkeypatch.setattr("src.scanner.git_changes._run_git", fake_run_git)
+    monkeypatch.setattr("src.scanner.git_changes.os.path.samefile", fake_samefile)
+
+    from src.scanner.git_changes import validate_repo_root
+
+    assert validate_repo_root(repo) == repo.resolve()
+    assert observed_paths == [str(Path(trailing_toplevel).resolve())]

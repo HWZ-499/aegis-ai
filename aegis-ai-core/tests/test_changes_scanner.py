@@ -578,3 +578,228 @@ def test_changes_cli_defaults_repo_and_base_when_omitted(
     assert payload["status"] == "complete"
     assert payload["base_commit"] == sha
     assert payload["summary"]["new"] == 1
+
+
+def test_g3_ambiguous_short_ref_fails_with_invalid_base_and_exit_2(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repo = tmp_path / "g3_repo"
+    start_sha = _init_repo(repo, {"app/settings.py": SAFE_PY})
+    _git(repo, "branch", "qa-common-name")
+    (repo / "app/settings.py").write_bytes(FIXTURE_CRED_A.encode("utf-8"))
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "tag commit")
+    tag_sha = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "tag", "qa-common-name")
+    _git(repo, "config", "core.warnAmbiguousRefs", "false")
+
+    # Explicit branch and tag still work.
+    assert scan_changes(repo, "refs/heads/qa-common-name")["base_commit"] == start_sha
+    assert scan_changes(repo, "refs/tags/qa-common-name")["status"] == "no_changes"
+    assert scan_changes(repo, tag_sha)["status"] == "no_changes"
+
+    # Ambiguous short name returns failed + invalid_base + exit 2.
+    rc = run_changes_command(["--repo", str(repo), "--base", "qa-common-name"])
+    out = capsys.readouterr()
+    payload = json.loads(out.out)
+    assert rc == 2
+    assert out.err == ""
+    assert payload["status"] == "failed"
+    assert payload["error"] == "invalid_base"
+    assert payload["base_commit"] is None
+    assert payload["files"] == []
+    assert payload["findings"] == []
+
+
+def test_t2_tree_sitter_error_tree_returns_partial_on_both_sides_and_preserves_valid_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from types import SimpleNamespace
+
+    # 1. Controlled error-tree test on worktree side (mixed repo: one error-tree file + one valid file).
+    repo = tmp_path / "t2_worktree_repo"
+    _init_repo(repo, {"app/settings.py": FIXTURE_CRED_A, "app/other.py": SAFE_PY})
+    (repo / "app/settings.py").write_bytes(b"def add():\n    return (1 +\n 2)\n")
+    (repo / "app/other.py").write_bytes(FIXTURE_CRED_A.encode("utf-8"))
+
+    # Run with real parser first: if tree-sitter flags has_error, verify real behavior.
+    real_res = scan_changes(repo, "HEAD")
+    real_parser = PythonAnalyzer(get_default_rules_for_language("python", include_dsl=False))._ts_parser
+    assert real_parser is not None
+    if real_parser.parse(b"def add():\n    return (1 +\n 2)\n").root_node.has_error:
+        assert real_res["status"] == "partial"
+        assert exit_code_for_result(real_res) == 2
+        assert real_res["files"] == [
+            {"path": "app/other.py", "change": "modified", "issue": None},
+            {"path": "app/settings.py", "change": "modified", "issue": "analysis_error"},
+        ]
+        assert [f["path"] for f in real_res["findings"]] == ["app/other.py"]
+
+    # 2. Controllable error-tree injection (future-proof even if tree-sitter grammar upgrades).
+    class ErrorTreeParser:
+        def __init__(self, inner: Any, error_marker: bytes) -> None:
+            self._inner = inner
+            self._error_marker = error_marker
+
+        def parse(self, data: bytes) -> Any:
+            if self._error_marker in data:
+                return SimpleNamespace(root_node=SimpleNamespace(has_error=True, is_missing=False))
+            return self._inner.parse(data)
+
+    monkeypatch.setattr(
+        "src.scanner.changes_scanner._create_python_core_analyzer",
+        lambda: _analyzer_with_parser(ErrorTreeParser(real_parser, b"TRIGGER_ERROR_TREE")),
+    )
+    # Worktree side error tree
+    (repo / "app/settings.py").write_bytes(b"x = 'TRIGGER_ERROR_TREE'\n")
+    wt_err = scan_changes(repo, "HEAD")
+    assert wt_err["status"] == "partial"
+    assert exit_code_for_result(wt_err) == 2
+    assert wt_err["files"] == [
+        {"path": "app/other.py", "change": "modified", "issue": None},
+        {"path": "app/settings.py", "change": "modified", "issue": "analysis_error"},
+    ]
+    assert [f["path"] for f in wt_err["findings"]] == ["app/other.py"]
+
+    # Base side error tree
+    base_repo = tmp_path / "t2_base_repo"
+    _init_repo(base_repo, {"app/settings.py": "x = 'TRIGGER_ERROR_TREE'\n"})
+    (base_repo / "app/settings.py").write_bytes(SAFE_PY.encode("utf-8"))
+    base_err = scan_changes(base_repo, "HEAD")
+    assert base_err["status"] == "partial"
+    assert exit_code_for_result(base_err) == 2
+    assert base_err["files"] == [{"path": "app/settings.py", "change": "modified", "issue": "analysis_error"}]
+    assert base_err["findings"] == []
+
+
+def _analyzer_with_parser(custom_parser: Any) -> PythonAnalyzer:
+    analyzer = PythonAnalyzer(get_default_rules_for_language("python", include_dsl=False))
+    analyzer._ts_parser = custom_parser
+    return analyzer
+
+
+def test_t3_internal_taint_and_graph_exceptions_propagate_without_leaking_stderr(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from src.analysis.taint import TaintAnalyzer
+    from src.analysis.taint.taint_graph import TaintGraph
+
+    repo = tmp_path / "t3_repo"
+    _init_repo(repo, {"app/settings.py": SAFE_PY, "app/other.py": SAFE_PY})
+    (repo / "app/settings.py").write_bytes(FIXTURE_CRED_A.encode("utf-8"))
+    (repo / "app/other.py").write_bytes(FIXTURE_CRED_B.encode("utf-8"))
+
+    # 1. Fault injected inside TaintAnalyzer._collect_assignments on one file only (mixed success + failure).
+    real_collect = TaintAnalyzer._collect_assignments
+
+    def fail_on_settings(self: Any, root_node: Any) -> None:
+        if self._current_file.endswith("settings.py"):
+            raise ValueError("P1_SIMULATED_INTERNAL_FAILURE")
+        real_collect(self, root_node)
+
+    monkeypatch.setattr(TaintAnalyzer, "_collect_assignments", fail_on_settings)
+    rc = run_changes_command(["--repo", str(repo), "--base", "HEAD"])
+    captured = capsys.readouterr()
+    payload = json.loads(captured.out)
+
+    assert rc == 2
+    assert "P1_SIMULATED_INTERNAL_FAILURE" not in captured.out + captured.err
+    assert captured.err == ""
+    assert payload["status"] == "partial"
+    assert payload["files"] == [
+        {"path": "app/other.py", "change": "modified", "issue": None},
+        {"path": "app/settings.py", "change": "modified", "issue": "analysis_error"},
+    ]
+    assert [f["path"] for f in payload["findings"]] == ["app/other.py"]
+
+    # 2. Fault injected inside TaintGraph.find_paths_to_sinks (previously swallowed by safe_find_paths).
+    monkeypatch.setattr(TaintAnalyzer, "_collect_assignments", real_collect)
+    monkeypatch.setattr(
+        TaintGraph,
+        "find_paths_to_sinks",
+        lambda _self: (_ for _ in ()).throw(RuntimeError("P1_GRAPH_INTERNAL_LEAK")),
+    )
+    rc2 = run_changes_command(["--repo", str(repo), "--base", "HEAD"])
+    captured2 = capsys.readouterr()
+    payload2 = json.loads(captured2.out)
+    assert rc2 == 2
+    assert "P1_GRAPH_INTERNAL_LEAK" not in captured2.out + captured2.err
+    assert captured2.err == ""
+    assert payload2["status"] == "partial"
+    assert payload2["findings"] == []
+    assert all(f["issue"] == "analysis_error" for f in payload2["files"])
+
+
+def test_l2_deleted_python_file_under_symlinked_ancestor_is_unsupported_not_disappeared(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = tmp_path / "l2_repo"
+    _init_repo(repo, {"app/settings.py": FIXTURE_CRED_A})
+
+    # Delete tracked file so Git reports `D app/settings.py`, while simulating `app` replaced by a dir symlink.
+    (repo / "app/settings.py").unlink()
+    real_lstat = os.lstat
+
+    def mock_dir_symlink(path: os.PathLike[str] | str, *args: Any, **kwargs: Any) -> os.stat_result:
+        st = real_lstat(path, *args, **kwargs)
+        if Path(path).name == "app":
+            return os.stat_result((stat.S_IFLNK | 0o777, *st[1:]))
+        return st
+
+    monkeypatch.setattr("src.scanner.git_changes.os.lstat", mock_dir_symlink)
+    result = scan_changes(repo, "HEAD")
+
+    assert result["status"] == "partial"
+    assert exit_code_for_result(result) == 2
+    assert result["files"] == [{"path": "app/settings.py", "change": "deleted", "issue": "unsupported_file"}]
+    assert result["findings"] == []
+
+
+def test_m3_single_line_multiple_statements_preserves_existing_finding(tmp_path: Path) -> None:
+    repo = tmp_path / "m3_repo"
+    _init_repo(repo, {"app/settings.py": "label = 1; " + FIXTURE_CRED_A})
+
+    # Changing only the adjacent unrelated statement keeps the finding as existing (1 -> 1).
+    (repo / "app/settings.py").write_bytes(("中文名称 = 2; " + FIXTURE_CRED_A).encode("utf-8"))
+    unchanged_hit = scan_changes(repo, "HEAD")
+    assert unchanged_hit["status"] == "complete"
+    assert unchanged_hit["findings"] == [
+        {
+            "path": "app/settings.py",
+            "rule_id": "HARDCODED_CREDENTIALS_PY_AST",
+            "severity": "High",
+            "state": "existing",
+            "before_line": 1,
+            "after_line": 1,
+        }
+    ]
+
+    # Changing the hit statement itself splits into new + no_longer_detected.
+    (repo / "app/settings.py").write_bytes(("label = 1; " + FIXTURE_CRED_B).encode("utf-8"))
+    replaced_hit = scan_changes(repo, "HEAD")
+    assert replaced_hit["status"] == "complete"
+    assert [(f["state"], f["before_line"], f["after_line"]) for f in replaced_hit["findings"]] == [
+        ("new", None, 1),
+        ("no_longer_detected", 1, None),
+    ]
+
+
+def test_w1_invalid_escape_syntax_warning_does_not_pollute_cli_stderr(tmp_path: Path) -> None:
+    repo = tmp_path / "w1_repo"
+    _init_repo(repo, {"app/settings.py": SAFE_PY})
+    (repo / "app/settings.py").write_bytes(b"path = 'demo\\path'\n")
+    core_root = Path(__file__).resolve().parents[1]
+
+    proc = subprocess.run(
+        [sys.executable, "-m", "src.scanner.cli", "changes", "--repo", str(repo), "--base", "HEAD"],
+        cwd=core_root,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+    assert proc.returncode == 0
+    assert proc.stderr == ""
+    payload = json.loads(proc.stdout)
+    assert payload["status"] == "complete"
+    assert payload["findings"] == []
