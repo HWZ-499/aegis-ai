@@ -17,13 +17,26 @@ from __future__ import annotations
 import ast
 import logging
 from collections.abc import Iterable
+from dataclasses import dataclass
 from pathlib import Path
+from typing import Any, Literal
 
 from ..base import AnalysisContext, SecurityRule
 from ..tree_sitter_runtime import get_thread_parser
 from .runtime import log_analysis_degradation
 
 logger = logging.getLogger(__name__)
+
+PythonAnalysisIssue = Literal["parse_error", "analysis_error"]
+
+
+@dataclass(frozen=True)
+class PythonAnalysisResult:
+    """Explicit result of raw Python analysis, distinguishing empty findings from parse/analysis failures."""
+
+    findings: list[dict[str, Any]]
+    issue: PythonAnalysisIssue | None = None
+
 
 # Tree-sitter 导入（Python 分析器也需要它来运行 TaintAnalyzer）
 try:
@@ -120,5 +133,82 @@ class PythonAnalyzer:
 
         return context.findings
 
+    def analyze_detailed(
+        self,
+        code: str,
+        file_path: Path,
+        *,
+        require_taint: bool = True,
+    ) -> PythonAnalysisResult:
+        """
+        Execute raw Python analysis without suppression filtering, returning explicit parse/analysis status.
 
-__all__ = ["PythonAnalyzer"]
+        Syntax failures, unavailable/failing taint analysis, or rule exceptions are surfaced via ``issue``
+        rather than silently downgraded to an empty findings list.
+        """
+        normalized_code = code.replace("\r\n", "\n").replace("\r", "\n")
+
+        # 1. Parse Python stdlib AST first so syntax errors are always classified accurately.
+        try:
+            stdlib_tree = ast.parse(normalized_code)
+        except (SyntaxError, ValueError):
+            return PythonAnalysisResult(findings=[], issue="parse_error")
+
+        # 2. Build analysis context.
+        context = AnalysisContext(
+            file_path=file_path,
+            language="python",
+        )
+        context.extras["source"] = normalized_code
+
+        # 3. Build unified taint graph via Tree-sitter; never silently ignore degradation.
+        if self._ts_parser is None:
+            if require_taint:
+                return PythonAnalysisResult(findings=[], issue="analysis_error")
+        else:
+            try:
+                from ..taint import TaintAnalyzer
+
+                taint_analyzer = TaintAnalyzer(language="python", initialize_parser=False)
+                ts_tree = self._ts_parser.parse(normalized_code.encode("utf-8"))
+                taint_analyzer.analyze_tree(ts_tree.root_node, str(file_path), normalized_code)
+                context.taint_graph = taint_analyzer.get_graph()
+                context.dataflow_tracker = None
+            except (
+                ImportError,
+                RuntimeError,
+                ValueError,
+                TypeError,
+                AttributeError,
+                LookupError,
+                OSError,
+                RecursionError,
+            ):
+                return PythonAnalysisResult(findings=[], issue="analysis_error")
+
+        # 4. Run rules; convert any rule failure into explicit analysis_error.
+        try:
+            for rule in self.rules:
+                rule.before_file(context)
+            for node in ast.walk(stdlib_tree):
+                for rule in self.rules:
+                    rule.visit(node, context)
+            for rule in self.rules:
+                rule.after_file(context)
+        except (
+            RuntimeError,
+            ValueError,
+            TypeError,
+            AttributeError,
+            LookupError,
+            ArithmeticError,
+            AssertionError,
+            OSError,
+            RecursionError,
+        ):
+            return PythonAnalysisResult(findings=[], issue="analysis_error")
+
+        return PythonAnalysisResult(findings=context.findings, issue=None)
+
+
+__all__ = ["PythonAnalysisIssue", "PythonAnalysisResult", "PythonAnalyzer"]
