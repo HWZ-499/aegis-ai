@@ -40,6 +40,46 @@ class PythonAnalysisResult:
     finding_ast_spans: tuple[tuple[int, int, int, int | None] | None, ...] = field(default=())
 
 
+def _iter_ast_nodes_with_stmt_span(
+    root: ast.AST,
+) -> list[tuple[ast.AST, tuple[int, int, int, int | None] | None]]:
+    """Yield every AST node paired with its innermost enclosing statement span.
+
+    Simple statements supply their exact ``(lineno, col_offset, end_lineno, end_col_offset)``
+    span to themselves and all nested expression children, so:
+    - nested sub-expressions in one statement (e.g. ``open(os.path.join(...))``) share one span
+      and deduplicate cleanly;
+    - separate statements on the same physical line (e.g. ``a = ...; b = ...``) have distinct
+      spans and are both preserved.
+    """
+    ordered: list[tuple[ast.AST, tuple[int, int, int, int | None] | None]] = []
+
+    def _visit(node: ast.AST, current_span: tuple[int, int, int, int | None] | None) -> None:
+        span = current_span
+        if isinstance(node, ast.stmt):
+            lineno = getattr(node, "lineno", None)
+            col = getattr(node, "col_offset", None)
+            end_lineno = getattr(node, "end_lineno", None) or lineno
+            end_col = getattr(node, "end_col_offset", None)
+            if lineno is not None and col is not None and end_lineno is not None:
+                if not hasattr(node, "body") and not hasattr(node, "cases"):
+                    span = (
+                        int(lineno),
+                        int(col),
+                        int(end_lineno),
+                        int(end_col) if end_col is not None else None,
+                    )
+                else:
+                    # Compound statement header (body statements override with their own spans).
+                    span = (int(lineno), int(col), int(lineno), None)
+        ordered.append((node, span))
+        for child in ast.iter_child_nodes(node):
+            _visit(child, span)
+
+    _visit(root, None)
+    return ordered
+
+
 # Tree-sitter 导入（Python 分析器也需要它来运行 TaintAnalyzer）
 try:
     from tree_sitter import Parser
@@ -158,10 +198,12 @@ class PythonAnalyzer:
         except (SyntaxError, ValueError):
             return PythonAnalysisResult(findings=[], issue="parse_error")
 
-        # 2. Build analysis context.
+        # 2. Build analysis context with position-aware deduplication so independent hits
+        #    on the same line are preserved while duplicate emits at the same node are suppressed.
         context = AnalysisContext(
             file_path=file_path,
             language="python",
+            _position_aware_dedup=True,
         )
         context.extras["source"] = normalized_code
 
@@ -205,31 +247,22 @@ class PythonAnalyzer:
         try:
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore", SyntaxWarning)
+                context._current_node_span = None
                 for rule in self.rules:
                     prev_count = len(context._findings)
                     rule.before_file(context)
                     finding_spans.extend([None] * (len(context._findings) - prev_count))
-                for node in ast.walk(stdlib_tree):
-                    node_lineno = getattr(node, "lineno", None)
-                    node_col = getattr(node, "col_offset", None)
-                    node_end_lineno = getattr(node, "end_lineno", None) or node_lineno
-                    node_end_col = getattr(node, "end_col_offset", None)
-                    node_span: tuple[int, int, int, int | None] | None = (
-                        (
-                            int(node_lineno),
-                            int(node_col),
-                            int(node_end_lineno),
-                            int(node_end_col) if node_end_col is not None else None,
-                        )
-                        if node_lineno is not None and node_col is not None and node_end_lineno is not None
-                        else None
-                    )
-                    for rule in self.rules:
-                        prev_count = len(context._findings)
-                        rule.visit(node, context)
-                        added = len(context._findings) - prev_count
-                        if added > 0:
-                            finding_spans.extend([node_span] * added)
+                try:
+                    for node, stmt_span in _iter_ast_nodes_with_stmt_span(stdlib_tree):
+                        context._current_node_span = stmt_span
+                        for rule in self.rules:
+                            prev_count = len(context._findings)
+                            rule.visit(node, context)
+                            added = len(context._findings) - prev_count
+                            if added > 0:
+                                finding_spans.extend([stmt_span] * added)
+                finally:
+                    context._current_node_span = None
                 for rule in self.rules:
                     prev_count = len(context._findings)
                     rule.after_file(context)

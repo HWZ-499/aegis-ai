@@ -104,8 +104,16 @@ class AnalysisContext:
     # 当前文件中已发现的问题列表（内部存储 Finding 模型）
     _findings: list[Any] = field(default_factory=list, repr=False)
 
-    # 去重键集合：防止同一 (rule_id, line, type) 重复报告
+    # 去重键集合：防止同一 (rule_id, line, type) 重复报告（默认旧语义）
     _seen_keys: set[tuple[str, int, str]] = field(default_factory=set, repr=False)
+
+    # 可选按位置去重（仅由 P1 analyze_detailed 启用）：保留同行不同语句/节点位置的独立命中，
+    # 仍抑制同一位置的重复上报。默认 False，完全保持旧入口语义。
+    _position_aware_dedup: bool = field(default=False, repr=False)
+    _current_node_span: tuple[int, int, int, int | None] | None = field(default=None, repr=False)
+    _seen_position_keys: set[tuple[str, int, str, tuple[int, int, int, int | None] | None]] = field(
+        default_factory=set, repr=False
+    )
 
     # 其他可扩展的上下文信息
     extras: dict[str, Any] = field(default_factory=dict)
@@ -142,26 +150,50 @@ class AnalysisContext:
                 result.append(f)
         return result
 
+    def _resolve_dedup_position(self, line: int, column: int) -> tuple[int, int, int, int | None] | None:
+        """Resolve local in-memory node/statement position for position-aware deduplication."""
+        span = self._current_node_span
+        if span is not None and span[0] <= line <= span[2]:
+            return span
+        if column > 0:
+            return (line, column, line, None)
+        return None
+
+    def _is_duplicate_finding(self, rule_id: str, line: int, vuln_type: str, column: int) -> bool:
+        """Check and record deduplication key according to active deduplication mode."""
+        if not rule_id:
+            return False
+        if self._position_aware_dedup:
+            pos_key = (rule_id, line, vuln_type, self._resolve_dedup_position(line, column))
+            if pos_key in self._seen_position_keys:
+                return True
+            self._seen_position_keys.add(pos_key)
+            return False
+        dedup_key = (rule_id, line, vuln_type)
+        if dedup_key in self._seen_keys:
+            return True
+        self._seen_keys.add(dedup_key)
+        return False
+
     def add_finding(self, finding: dict[str, Any] | Finding) -> None:
         """
         向上下文中追加一条扫描结果。
 
         接受 dict 或 Finding 模型，内部统一存储为 Finding。
-        自动去重：同一 (rule_id, line, type) 不会重复报告。
+        默认按 (rule_id, line, type) 去重；启用 _position_aware_dedup 时按
+        (rule_id, line, type, node_span) 去重以保留同行不同位置的独立命中。
         """
         from src.core.models import Finding
 
         if isinstance(finding, dict):
-            # 去重检查
-            dedup_key = (
-                finding.get("rule_id", ""),
-                finding.get("line", 0),
-                finding.get("type", ""),
-            )
-            if dedup_key[0] and dedup_key in self._seen_keys:
+            rule_id = str(finding.get("rule_id", "") or "")
+            raw_line = finding.get("line", 0)
+            line = int(raw_line) if isinstance(raw_line, int) and not isinstance(raw_line, bool) else 0
+            vuln_type = str(finding.get("type", "") or "")
+            raw_col = finding.get("column", 0)
+            column = int(raw_col) if isinstance(raw_col, int) and not isinstance(raw_col, bool) else 0
+            if self._is_duplicate_finding(rule_id, line, vuln_type, column):
                 return
-            if dedup_key[0]:
-                self._seen_keys.add(dedup_key)
 
             finding = finding.copy()
             finding.setdefault("file", str(self.file_path))
@@ -169,15 +201,12 @@ class AnalysisContext:
             finding.setdefault("language", self.language)
             self._findings.append(Finding.from_legacy_dict(finding))
         elif hasattr(finding, "model_dump"):
-            # Finding 模型去重
             rule_id = getattr(finding, "rule_id", "") or ""
             line = getattr(finding, "line", 0) or 0
-            vuln_type = getattr(finding, "type", "") or ""
-            dedup_key = (rule_id, line, vuln_type)
-            if rule_id and dedup_key in self._seen_keys:
+            vuln_type = getattr(finding, "type", "") or getattr(finding, "vuln_type", "") or ""
+            column = getattr(finding, "column", 0) or 0
+            if self._is_duplicate_finding(rule_id, line, vuln_type, column):
                 return
-            if rule_id:
-                self._seen_keys.add(dedup_key)
             self._findings.append(finding)
         else:
             raise TypeError("finding 必须是 dict 或 Finding 模型")

@@ -803,3 +803,100 @@ def test_w1_invalid_escape_syntax_warning_does_not_pollute_cli_stderr(tmp_path: 
     payload = json.loads(proc.stdout)
     assert payload["status"] == "complete"
     assert payload["findings"] == []
+
+
+def test_m4_same_line_independent_hits_and_line_join_split_preserve_multiplicity(tmp_path: Path) -> None:
+    stmt_a = FIXTURE_CRED_A.rstrip()
+    stmt_b = 'api_key = "demo-review-202938"'
+    stmt_c = 'api_key = "demo-review-302938"'
+
+    def run_case(name: str, before: str, after: str) -> dict[str, Any]:
+        repo = tmp_path / name
+        _init_repo(repo, {"app/settings.py": before + "\n"})
+        (repo / "app/settings.py").write_bytes((after + "\n").encode("utf-8"))
+        return scan_changes(repo, "HEAD")
+
+    def states(res: dict[str, Any]) -> list[tuple[str, int | None, int | None]]:
+        return sorted(
+            [(f["state"], f["before_line"], f["after_line"]) for f in res["findings"]],
+            key=lambda row: (row[0], row[1] or 0, row[2] or 0),
+        )
+
+    # M4a: add two independent hits on the same line -> 2 new
+    r_a = run_case("m4a", SAFE_PY.rstrip(), f"{stmt_a}; {stmt_b}")
+    assert states(r_a) == [("new", None, 1), ("new", None, 1)]
+    assert r_a["summary"]["new"] == 2
+
+    # M4b: append second hit to existing line -> 1 existing + 1 new
+    r_b = run_case("m4b", stmt_a, f"{stmt_a}; {stmt_b}")
+    assert states(r_b) == [("existing", 1, 1), ("new", None, 1)]
+
+    # M4c: replace second hit's literal on same line -> 1 existing + 1 new + 1 no_longer_detected
+    r_c = run_case("m4c", f"{stmt_a}; {stmt_b}", f"{stmt_a}; {stmt_c}")
+    assert states(r_c) == [("existing", 1, 1), ("new", None, 1), ("no_longer_detected", 1, None)]
+
+    # M4d: join two separate lines onto one line -> 2 existing (1->1, 2->1)
+    r_d = run_case("m4d", f"{stmt_a}\n{stmt_b}", f"{stmt_a}; {stmt_b}")
+    assert states(r_d) == [("existing", 1, 1), ("existing", 2, 1)]
+
+    # M4e: split one line into two lines -> 2 existing (1->1, 1->2)
+    r_e = run_case("m4e", f"{stmt_a}; {stmt_b}", f"{stmt_a}\n{stmt_b}")
+    assert states(r_e) == [("existing", 1, 1), ("existing", 1, 2)]
+
+    # M4f: identical statements joined onto one line -> 2 existing (1->1, 2->1), and removing one -> 1 existing + 1 lost
+    r_f = run_case("m4f", f"{stmt_a}\n{stmt_a}", f"{stmt_a}; {stmt_a}")
+    assert states(r_f) == [("existing", 1, 1), ("existing", 2, 1)]
+    r_f2 = run_case("m4f_reduce", f"{stmt_a}; {stmt_a}", stmt_a)
+    assert states(r_f2) == [("existing", 1, 1), ("no_longer_detected", 1, None)]
+
+
+def test_m4_same_position_duplicate_emit_still_suppressed_and_legacy_dedup_preserved(
+    tmp_path: Path,
+) -> None:
+    # 1. Single multi-target Assign emits twice at the EXACT same AST node span -> must still dedup to 1.
+    repo = tmp_path / "same_pos_repo"
+    _init_repo(repo, {"app/settings.py": SAFE_PY})
+    (repo / "app/settings.py").write_bytes(b'password = secret = "demo-review-123456"\n')
+    multi_target = scan_changes(repo, "HEAD")
+    assert multi_target["status"] == "complete"
+    assert multi_target["summary"]["new"] == 1
+    assert len(multi_target["findings"]) == 1
+
+    # 2. Custom rule emitting twice for the exact same AST node in one visit -> deduplicated to 1.
+    class DoubleEmitRule(SecurityRule):
+        def __init__(self) -> None:
+            super().__init__(rule_id="DOUBLE_EMIT_TEST", severity="High", languages=["python"])
+
+        def visit(self, node: Any, context: AnalysisContext) -> None:
+            if isinstance(node, __import__("ast").Assign):
+                context.add_finding({"type": "TEST", "rule_id": self.rule_id, "severity": "High", "line": node.lineno})
+                context.add_finding({"type": "TEST", "rule_id": self.rule_id, "severity": "High", "line": node.lineno})
+
+    analyzer = PythonAnalyzer([DoubleEmitRule()])
+    # One statement emitting twice -> suppressed to 1.
+    single = analyzer.analyze_detailed("x = 1\n", Path("app/settings.py"))
+    assert single.issue is None
+    assert len(single.findings) == 1
+    # Two separate statements on the same line, each emitting twice -> 2 independent hits preserved.
+    two_stmts = analyzer.analyze_detailed("x = 1; y = 2\n", Path("app/settings.py"))
+    assert two_stmts.issue is None
+    assert len(two_stmts.findings) == 2
+
+    # 3. Nested sub-expressions inside ONE statement (e.g. open(os.path.join(...))) still deduplicate to 1.
+    nested_code = (
+        "import os\n"
+        "from flask import request\n\n"
+        "def load():\n"
+        "    file_path = request.args['p']\n"
+        '    return open(os.path.join("/var/www", file_path), "rb").read()\n'
+    )
+    nested_res = PythonAnalyzer(get_default_rules_for_language("python", include_dsl=False)).analyze_detailed(
+        nested_code, Path("app/views.py")
+    )
+    assert nested_res.issue is None
+    assert [(f["rule_id"], f["line"]) for f in nested_res.findings] == [("PATH_TRAVERSAL_PY_AST", 6)]
+
+    # 4. Legacy PythonAnalyzer.analyze() and analyze_python() keep original (rule_id, line, type) dedup.
+    joined = FIXTURE_CRED_A.rstrip() + '; api_key = "demo-review-202938"\n'
+    legacy_findings = analyze_python(joined, Path("app/settings.py"), include_dsl=False)
+    assert len(legacy_findings) == 1

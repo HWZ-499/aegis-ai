@@ -98,6 +98,7 @@ class _NormalizedRawFinding:
     rule_id: str
     severity: SeverityLevel
     line: int
+    sort_col: int
     content_key: TokenKey
     order: int
 
@@ -258,6 +259,7 @@ def _analyze_python_side(
         raw_col = finding.get("column", 0)
         column = raw_col if isinstance(raw_col, int) and not isinstance(raw_col, bool) and raw_col > 0 else 0
         ast_span = outcome.finding_ast_spans[idx] if idx < len(outcome.finding_ast_spans) else None
+        sort_col = ast_span[1] if (ast_span is not None and ast_span[0] == raw_line) else column
 
         key = fingerprinter.key_for_location(raw_line, column, ast_span=ast_span)
         normalized.append(
@@ -265,6 +267,7 @@ def _analyze_python_side(
                 rule_id=rule_id,
                 severity=severity,
                 line=raw_line,
+                sort_col=sort_col,
                 content_key=key,
                 order=idx,
             )
@@ -290,8 +293,8 @@ def _diff_file_findings(
     results: list[dict[str, Any]] = []
     all_keys = set(before_groups.keys()) | set(after_groups.keys())
     for key in all_keys:
-        left_items = sorted(before_groups.get(key, ()), key=lambda f: (f.line, f.order))
-        right_items = sorted(after_groups.get(key, ()), key=lambda f: (f.line, f.order))
+        left_items = sorted(before_groups.get(key, ()), key=lambda f: (f.line, f.sort_col, f.order))
+        right_items = sorted(after_groups.get(key, ()), key=lambda f: (f.line, f.sort_col, f.order))
         paired = min(len(left_items), len(right_items))
 
         for idx in range(paired):
