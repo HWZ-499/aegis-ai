@@ -215,10 +215,14 @@ class TaintAnalyzer:
             logger.warning("污点分析代码失败 [%s]: %s", file_path or "<inline>", e)
             return []
 
-    def analyze_tree(self, root_node: Any, file_path: str, code: str = "") -> None:
+    def analyze_tree(self, root_node: Any, file_path: str, code: str = "", *, strict: bool = False) -> None:
         """
         基于已有 AST 根节点构建污点图（2.1 统一污点系统）。
         不解析、不返回 findings，仅填充 self.graph 供规则层查询。
+
+        Args:
+            strict: 为 True 时，任何解析节点不可用或内部污点构建异常将直接抛出，
+                不吞掉异常也不输出原始异常日志。
         """
         self._current_file = file_path
         self._current_code = code or ""
@@ -229,13 +233,17 @@ class TaintAnalyzer:
         self._guard_if_nodes.clear()
         self._dominator_tree = None
         if not TREE_SITTER_AVAILABLE or not isinstance(root_node, Node):
+            if strict:
+                raise RuntimeError("Tree-sitter root node unavailable for taint analysis")
             return
         try:
             self._collect_assignments(root_node)
             self._identify_sources_and_sinks(root_node)
             self._build_dataflow_edges()
-            self._build_and_apply_dominator_tree()
+            self._build_and_apply_dominator_tree(strict=strict)
         except (RuntimeError, ValueError) as e:
+            if strict:
+                raise
             logger.warning("analyze_tree 构建污点图失败 [%s]: %s", file_path, e)
 
     def _analyze_from_root(self, root: Any, file_path: str, code: str) -> list[TaintFinding]:
@@ -1702,7 +1710,7 @@ class TaintAnalyzer:
         目前保持轻量级——后续可在此扩展 CFG 级跨块传播。
         """
 
-    def _build_and_apply_dominator_tree(self) -> None:
+    def _build_and_apply_dominator_tree(self, *, strict: bool = False) -> None:
         """
         基于已收集的 Guard Clause if 节点构建 CFG 和支配树，
         然后用支配关系增强 Guard Clause 净化的精确度。
@@ -1780,6 +1788,8 @@ class TaintAnalyzer:
             )
 
         except (RuntimeError, ValueError) as e:
+            if strict:
+                raise
             logger.debug("Dominator Tree 构建或应用失败: %s", e)
 
     def _generate_findings(self, paths: list[TaintPath]) -> list[TaintFinding]:

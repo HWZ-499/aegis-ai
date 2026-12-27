@@ -7,24 +7,6 @@ import argparse
 import sys
 from pathlib import Path
 
-from src.scanner.ai_analyzer import AIAnalyzer
-from src.scanner.baseline import Baseline
-from src.scanner.incremental_scanner import IncrementalScanner
-from src.scanner.project_scanner import ProjectScanner
-from src.scanner.rag_enhancer import RAGEnhancer
-from src.scanner.report_generator import ReportGenerator
-from src.scanner.rules_cli import run_rules_command
-from src.scanner.taint_enhancer import TAINT_ANALYSIS_AVAILABLE, TaintEnhancer, enhance_scan_results
-
-# 跨文件分析
-try:
-    from src.analysis.taint import CrossFileAnalyzer
-
-    CROSS_FILE_AVAILABLE = True
-except ImportError:
-    CROSS_FILE_AVAILABLE = False
-    CrossFileAnalyzer = None  # type: ignore[misc,assignment]
-
 
 def _build_ai_code_contexts(results: dict[str, list[dict]], project_path: Path) -> dict[str, str]:
     """Build file source snippets for AI analysis, preferring absolute finding paths when available."""
@@ -48,8 +30,30 @@ def _build_ai_code_contexts(results: dict[str, list[dict]], project_path: Path) 
 def main(argv: list[str] | None = None):
     """命令行主函数"""
     argv = sys.argv[1:] if argv is None else list(argv)
+    if argv[:1] == ["changes"]:
+        from src.scanner.changes_cli import run_changes_command
+
+        sys.exit(run_changes_command(argv[1:]))
     if argv[:1] == ["rules"]:
+        from src.scanner.rules_cli import run_rules_command
+
         sys.exit(run_rules_command(argv[1:]))
+
+    from src.scanner.ai_analyzer import AIAnalyzer
+    from src.scanner.baseline import Baseline
+    from src.scanner.incremental_scanner import IncrementalScanner
+    from src.scanner.project_scanner import ProjectScanner
+    from src.scanner.rag_enhancer import RAGEnhancer
+    from src.scanner.report_generator import ReportGenerator
+    from src.scanner.taint_enhancer import TAINT_ANALYSIS_AVAILABLE, TaintEnhancer, enhance_scan_results
+
+    try:
+        from src.analysis.taint import CrossFileAnalyzer
+
+        cross_file_available = True
+    except ImportError:
+        cross_file_available = False
+        CrossFileAnalyzer = None  # type: ignore[misc,assignment]
 
     parser = argparse.ArgumentParser(
         description=(
@@ -263,7 +267,7 @@ def main(argv: list[str] | None = None):
 
         # 跨文件分析。完整扫描由 ProjectScanner 统一执行；增量扫描在此补充全项目调用图。
         if args.cross_file:
-            if not CROSS_FILE_AVAILABLE:
+            if not cross_file_available or CrossFileAnalyzer is None:
                 if args.verbose:
                     print("\n⚠️ 跨文件分析不可用（缺少依赖）")
             elif args.incremental:
