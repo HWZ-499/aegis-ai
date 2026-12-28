@@ -14,7 +14,7 @@ from copy import deepcopy
 from dataclasses import dataclass, field
 from typing import Any, cast
 
-from .base.encoding_utils import byte_col_to_utf16_col, slice_utf8_bytes
+from .base.encoding_utils import byte_col_to_utf16_col, slice_utf8_bytes, split_source_lines
 
 logger = logging.getLogger(__name__)
 
@@ -217,7 +217,7 @@ class IncrementalAnalyzer:
         if functions is None:
             return None
 
-        lines = code.splitlines()
+        lines = split_source_lines(code)
         selected: list[FunctionInfo] = []
         for name in changed_funcs:
             info = functions.get(name)
@@ -416,7 +416,7 @@ class IncrementalAnalyzer:
         if not func_types:
             return None
 
-        lines = code.splitlines()
+        lines = split_source_lines(code)
         functions: dict[str, FunctionInfo] = {}
         duplicate_state = [False]
         self._walk_functions(tree.root_node, func_types, code_bytes, lines, functions, duplicate_state)

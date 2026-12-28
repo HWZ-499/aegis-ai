@@ -99,6 +99,7 @@ interface PreviewFixCommandArgs {
   start_character?: number;
   end_line?: number;
   end_character?: number;
+  synthetic_range?: boolean;
   message?: string;
 }
 
@@ -586,10 +587,15 @@ export async function activate(context: ExtensionContext): Promise<void> {
       }
 
       const ruleId = requestedRuleId ?? getDiagnosticRuleId(aegisDiag);
+      const isSyntheticRange = Boolean(args?.synthetic_range);
       const requestStartLine = args?.start_line ?? aegisDiag.range.start.line + 1;
-      const requestStartChar = args?.start_character ?? aegisDiag.range.start.character;
+      const requestStartChar = isSyntheticRange
+        ? undefined
+        : (args?.start_character ?? aegisDiag.range.start.character);
       const requestEndLine = args?.end_line ?? aegisDiag.range.end.line + 1;
-      const requestEndChar = args?.end_character ?? aegisDiag.range.end.character;
+      const requestEndChar = isSyntheticRange
+        ? undefined
+        : (args?.end_character ?? aegisDiag.range.end.character);
       const requestMessage = args?.message ?? aegisDiag.message.substring(0, 500);
       if (isCppDocument(editor.document)) {
         window.showInformationMessage(
@@ -638,9 +644,10 @@ export async function activate(context: ExtensionContext): Promise<void> {
               uri: targetDocument.uri.toString(),
               rule_id: ruleId,
               start_line: requestStartLine,
-              start_character: requestStartChar,
+              ...(requestStartChar !== undefined ? { start_character: requestStartChar } : {}),
               end_line: requestEndLine,
-              end_character: requestEndChar,
+              ...(requestEndChar !== undefined ? { end_character: requestEndChar } : {}),
+              ...(isSyntheticRange ? { synthetic_range: true } : {}),
               message: requestMessage,
             });
           } catch (e) {

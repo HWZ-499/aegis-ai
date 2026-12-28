@@ -545,7 +545,9 @@ void createProcess(pPCB newPcb, char *name) {
         )
 
         assert '"fix_start_line": 6' in prompt
-        assert "只包含 fix_start_line 到 fix_end_line 的替换代码" in prompt
+        assert '"fix_start_character":' in prompt
+        assert '"fix_end_character":' in prompt
+        assert "精确 AST 节点" in prompt
         assert "strncpy(dst, src, sizeof(dst) - 1)" in prompt
 
 

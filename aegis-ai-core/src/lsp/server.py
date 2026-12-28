@@ -488,12 +488,23 @@ def finding_to_diagnostic(
     支持 TDD 7.1/7.2：字符级 range、related_locations → relatedInformation。
     当提供 source_code 与 file_path 时，使用智能模板生成精准修复建议（变量名替换 + 框架推断）。
     """
-    # 主诊断 range：优先字符级，否则退化为整行
+    # 主诊断 range：优先字符级，否则退化为整行（并显式记录 syntheticRange 标记，不依赖行长猜测）
+    raw_sc = finding.get("start_character")
+    raw_ec = finding.get("end_character")
+    has_char_bounds = (
+        isinstance(raw_sc, int)
+        and not isinstance(raw_sc, bool)
+        and raw_sc >= 0
+        and isinstance(raw_ec, int)
+        and not isinstance(raw_ec, bool)
+        and raw_ec >= 0
+    )
+    is_synthetic_range = not has_char_bounds
     if all(k in finding for k in ("start_line", "end_line")):
         start_line = max(finding.get("start_line", 1) - 1, 0)
         end_line = max(finding.get("end_line", 1) - 1, 0)
-        start_char = finding.get("start_character", 0)
-        end_char = finding.get("end_character", 999)
+        start_char = raw_sc if has_char_bounds else 0
+        end_char = raw_ec if has_char_bounds else 999
         range_ = lsp.Range(
             start=lsp.Position(line=start_line, character=start_char),
             end=lsp.Position(line=end_line, character=end_char),
@@ -599,6 +610,8 @@ def finding_to_diagnostic(
 
     # O3：将完整 taint path 数据附加到 diagnostic.data 供 Webview 使用
     diag_data: dict[str, Any] = {}
+    if is_synthetic_range:
+        diag_data["syntheticRange"] = True
     taint_analysis = finding.get("taint_analysis") or {}
     full_path = taint_analysis.get("full_path")
     if full_path and taint_analysis.get("has_taint_path"):
@@ -1133,6 +1146,20 @@ def create_server() -> LanguageServer:
             # WP7：示例修复属于模板/参考性质，标记为不可应用，不再暴露整行替换 WorkspaceEdit。
             # C/C++ 文件同样关闭一键应用修复，仅保留文本建议注释与基线/忽略操作。
             if lang_for_comment not in {"c", "cpp"}:
+                diag_data = getattr(diag, "data", None)
+                is_synthetic_diag = bool(isinstance(diag_data, dict) and diag_data.get("syntheticRange"))
+                preview_args: dict[str, Any] = {
+                    "uri": uri,
+                    "rule_id": rule_id,
+                    "start_line": diag.range.start.line + 1,
+                    "end_line": diag.range.end.line + 1,
+                    "message": diag.message[:500],
+                }
+                if is_synthetic_diag:
+                    preview_args["synthetic_range"] = True
+                else:
+                    preview_args["start_character"] = diag.range.start.character
+                    preview_args["end_character"] = diag.range.end.character
                 preferred_actions.append(
                     lsp.CodeAction(
                         title=f"Aegis: Preview AI Fix ({rule_id})",
@@ -1141,17 +1168,7 @@ def create_server() -> LanguageServer:
                         command=lsp.Command(
                             title="Preview AI Fix",
                             command="aegisAI.previewFix",
-                            arguments=[
-                                {
-                                    "uri": uri,
-                                    "rule_id": rule_id,
-                                    "start_line": diag.range.start.line + 1,
-                                    "start_character": diag.range.start.character,
-                                    "end_line": diag.range.end.line + 1,
-                                    "end_character": diag.range.end.character,
-                                    "message": diag.message[:500],
-                                }
-                            ],
+                            arguments=[preview_args],
                         ),
                         is_preferred=True,
                     )
@@ -1251,7 +1268,36 @@ def create_server() -> LanguageServer:
         end_line = int(payload.get("end_line", start_line))
         start_character = payload.get("start_character")
         end_character = payload.get("end_character")
+        synthetic_range = bool(payload.get("synthetic_range"))
         message = payload.get("message", "")
+
+        if not synthetic_range and start_character is not None and end_character is not None:
+            for cached_diag in _published_diagnostics_cache.get(fix_uri, []):
+                cached_code = str(getattr(cached_diag, "code", "") or "").strip()
+                cached_data = getattr(cached_diag, "data", None)
+                if (
+                    isinstance(cached_data, dict)
+                    and cached_data.get("syntheticRange") is True
+                    and (not cached_code or cached_code.upper() == rule_id.upper())
+                    and cached_diag.range.start.line + 1 == start_line
+                    and cached_diag.range.end.line + 1 == end_line
+                    and cached_diag.range.start.character == start_character
+                    and cached_diag.range.end.character == end_character
+                ):
+                    synthetic_range = True
+                    break
+        if not synthetic_range and start_character == 0 and end_character == 999:
+            for cached_finding in _findings_cache.get(fix_uri, []):
+                cf_line = int(cached_finding.get("start_line") or cached_finding.get("line") or 0)
+                cf_type = str(cached_finding.get("type") or "").strip().upper()
+                cf_rule = str(cached_finding.get("rule_id") or "").strip().upper()
+                if (
+                    cf_line == start_line
+                    and (cf_type == rule_id.upper() or cf_rule == rule_id.upper())
+                    and (cached_finding.get("start_character") is None or cached_finding.get("end_character") is None)
+                ):
+                    synthetic_range = True
+                    break
 
         def _error_response(error_code: str, error_message: str) -> dict[str, Any]:
             return {
@@ -1284,7 +1330,7 @@ def create_server() -> LanguageServer:
         except (RuntimeError, KeyError):
             return None
 
-        finding_like = {
+        finding_like: dict[str, Any] = {
             "type": rule_id,
             "severity": "High",
             "file": file_path,
@@ -1294,6 +1340,13 @@ def create_server() -> LanguageServer:
             "details": message,
             "language": lang,
         }
+        if synthetic_range:
+            finding_like["synthetic_range"] = True
+        else:
+            if isinstance(start_character, int) and not isinstance(start_character, bool) and start_character >= 0:
+                finding_like["start_character"] = start_character
+            if isinstance(end_character, int) and not isinstance(end_character, bool) and end_character >= 0:
+                finding_like["end_character"] = end_character
         if AI_ANALYZER_AVAILABLE and build_local_fix_analysis is not None:
             local_result = build_local_fix_analysis(finding_like, source, lang)
             if local_result is not None and local_result.fixed_code:
@@ -1323,7 +1376,7 @@ def create_server() -> LanguageServer:
                 "AI provider is not configured. Set Aegis › AI: Provider and the matching API key.",
             )
 
-        cache_key = (fix_uri, rule_id, start_line)
+        cache_key = (fix_uri, rule_id, start_line, start_character, end_line, end_character)
         ai_cache = getattr(server, "_ai_cache", {})
         result = ai_cache.get(cache_key) if ai_cache else None
 
@@ -1355,6 +1408,13 @@ def create_server() -> LanguageServer:
                 "AI reviewed this finding but did not return a safe replacement.",
             )
 
+        extra_rule_dirs: list[Path] | None = None
+        rules_allowed_root: Path | None = None
+        try:
+            extra_rule_dirs, rules_allowed_root = _resolve_lsp_rule_dirs(file_path, _workspace_ctx)
+        except RuntimeError as e:
+            logger.debug("Resolving rules_dirs for generateFix validation: %s", e)
+
         validation = validate_applicable_fix(
             source=source,
             file_path=file_path,
@@ -1370,6 +1430,9 @@ def create_server() -> LanguageServer:
             if result.fix_end_character is not None
             else (int(end_character) if isinstance(end_character, int) else None),
             is_example=False,
+            extra_rule_dirs=extra_rule_dirs,
+            rules_allowed_root=rules_allowed_root,
+            disabled_rules=set(_workspace_ctx.disabled_rules),
         )
         if not validation.applicable:
             return _error_response(

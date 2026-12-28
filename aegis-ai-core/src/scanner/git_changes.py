@@ -287,11 +287,12 @@ def _normalize_git_rel_path(raw_path: bytes) -> str:
 
 @dataclass(frozen=True)
 class _BaseTreeEntry:
-    """One leaf entry from `git ls-tree -r -z <base_commit>`."""
+    """One leaf entry from `git ls-tree -r -l -z <base_commit>`."""
 
     mode: str
     obj_type: str
     oid: str
+    size: int | None = None
 
 
 @dataclass(frozen=True)
@@ -300,10 +301,16 @@ class _WorktreeInspection:
 
     kind: Literal["missing", "regular", "symlink", "directory", "other", "ancestor_unsupported", "stat_error"]
     mode: str | None = None
+    size: int | None = None
+
+
+_MAX_BATCH_BLOB_BYTES = 1 * 1024 * 1024
+_MAX_BATCH_BLOB_COUNT = 128
+_STREAM_CHUNK_BYTES = 64 * 1024
 
 
 def _parse_ls_tree_z(payload: bytes) -> dict[str, _BaseTreeEntry]:
-    """Parse `git ls-tree -r -z <base_commit>` output into path -> (mode, type, oid)."""
+    """Parse `git ls-tree -r -l -z <base_commit>` (or without `-l`) into path -> (mode, type, oid, size)."""
     if not payload:
         return {}
 
@@ -319,17 +326,43 @@ def _parse_ls_tree_z(payload: bytes) -> dict[str, _BaseTreeEntry]:
         if not sep:
             raise GitCollectionError("git_error")
         try:
-            meta_parts = meta_bytes.decode("ascii", errors="strict").split(" ")
+            meta_parts = meta_bytes.decode("ascii", errors="strict").split()
         except UnicodeDecodeError as exc:
             raise GitCollectionError("git_error") from exc
-        if len(meta_parts) != 3:
+        if len(meta_parts) not in {3, 4}:
             raise GitCollectionError("git_error")
-        mode, obj_type, oid = meta_parts
+        mode, obj_type, oid = meta_parts[0], meta_parts[1], meta_parts[2]
+        size: int | None = None
+        if len(meta_parts) == 4 and meta_parts[3] != "-":
+            try:
+                size = int(meta_parts[3])
+            except ValueError as exc:
+                raise GitCollectionError("git_error") from exc
         if not mode or not oid or _ZERO_OID_RE.fullmatch(oid):
             raise GitCollectionError("git_error")
         rel_path = _normalize_git_rel_path(path_bytes)
-        entries[rel_path] = _BaseTreeEntry(mode=mode, obj_type=obj_type, oid=oid)
+        entries[rel_path] = _BaseTreeEntry(mode=mode, obj_type=obj_type, oid=oid, size=size)
     return entries
+
+
+def _parse_ls_files_skip_worktree_z(payload: bytes) -> set[str]:
+    """Parse `git ls-files -v -z` output to collect paths with the skip-worktree (`S`) flag."""
+    if not payload:
+        return set()
+
+    tokens = payload.split(b"\x00")
+    if tokens and tokens[-1] == b"":
+        tokens.pop()
+
+    skipped: set[str] = set()
+    for record in tokens:
+        if len(record) < 3 or record[1:2] != b" ":
+            continue
+        tag = record[0:1]
+        if tag == b"S":
+            rel_path = _normalize_git_rel_path(record[2:])
+            skipped.add(rel_path)
+    return skipped
 
 
 def _parse_ls_files_stage_z(payload: bytes) -> dict[str, tuple[str, str]]:
@@ -464,7 +497,7 @@ def _inspect_worktree_path(repo_root: Path, rel_path: str) -> _WorktreeInspectio
         return _WorktreeInspection(kind="directory", mode="040000")
     if stat.S_ISREG(target_stat.st_mode):
         disk_mode = "100755" if (os.name != "nt" and bool(target_stat.st_mode & 0o111)) else "100644"
-        return _WorktreeInspection(kind="regular", mode=disk_mode)
+        return _WorktreeInspection(kind="regular", mode=disk_mode, size=int(target_stat.st_size))
     return _WorktreeInspection(kind="other", mode=None)
 
 
@@ -498,23 +531,154 @@ def verify_deleted_path_ancestors(repo_root: Path, rel_path: str) -> None:
             raise UnsupportedFileError("symlink or non-directory ancestor")
 
 
+def _open_worktree_regular_file_fd(repo_root: Path, rel_path: str) -> int:
+    """Safely open a regular worktree file without following symlinks and return its OS file descriptor."""
+    if not _SAFE_REL_PATH_RE.fullmatch(rel_path):
+        raise UnsupportedFileError("unsafe relative path")
+
+    parts = rel_path.split("/")
+    if any(part in {"", ".", ".."} for part in parts):
+        raise UnsupportedFileError("unsafe relative path")
+
+    resolved_root = repo_root.resolve()
+    current = resolved_root
+    is_junction = getattr(os.path, "isjunction", None)
+    for part in parts[:-1]:
+        current = current / part
+        try:
+            st = os.lstat(current)
+        except OSError as exc:
+            raise FileReadError("parent stat failed") from exc
+        if stat.S_ISLNK(st.st_mode) or (callable(is_junction) and is_junction(current)) or not stat.S_ISDIR(st.st_mode):
+            raise UnsupportedFileError("non-directory or symlink parent")
+
+    target = current / parts[-1]
+    try:
+        target_stat = os.lstat(target)
+    except OSError as exc:
+        raise FileReadError("target stat failed") from exc
+
+    if stat.S_ISLNK(target_stat.st_mode) or (callable(is_junction) and is_junction(target)):
+        raise UnsupportedFileError("symlink target")
+    if not stat.S_ISREG(target_stat.st_mode):
+        raise UnsupportedFileError("non-regular target")
+
+    try:
+        resolved_parent = target.parent.resolve()
+        if not resolved_parent.is_relative_to(resolved_root):
+            raise UnsupportedFileError("path escapes repository")
+    except OSError as exc:
+        raise FileReadError("parent resolve failed") from exc
+
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    try:
+        fd = os.open(target, flags)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise UnsupportedFileError("symlink target") from exc
+        raise FileReadError("file open failed") from exc
+
+    try:
+        fd_stat = os.fstat(fd)
+    except OSError as exc:
+        os.close(fd)
+        raise FileReadError("file fstat failed") from exc
+
+    if not stat.S_ISREG(fd_stat.st_mode):
+        os.close(fd)
+        raise UnsupportedFileError("non-regular target")
+
+    return fd
+
+
+def _stream_compare_worktree_and_blob(repo_root: Path, rel_path: str, oid: str, timeout: float = 30.0) -> bool:
+    """Stream-compare a large regular worktree file against a Git blob in bounded 64 KiB chunks."""
+    fd = _open_worktree_regular_file_fd(repo_root, rel_path)
+    cmd = [
+        "git",
+        "--no-optional-locks",
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "core.quotepath=false",
+        "-C",
+        str(repo_root),
+        "cat-file",
+        "blob",
+        oid,
+    ]
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            env=_build_git_env(),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+    except (FileNotFoundError, OSError) as exc:
+        os.close(fd)
+        raise GitCollectionError("git_error") from exc
+
+    equal = True
+    try:
+        assert proc.stdout is not None
+        with os.fdopen(fd, "rb") as disk_handle:
+            while True:
+                disk_chunk = disk_handle.read(_STREAM_CHUNK_BYTES)
+                blob_chunk = proc.stdout.read(len(disk_chunk) if disk_chunk else _STREAM_CHUNK_BYTES)
+                while len(blob_chunk) < len(disk_chunk):
+                    more = proc.stdout.read(len(disk_chunk) - len(blob_chunk))
+                    if not more:
+                        break
+                    blob_chunk += more
+                if disk_chunk != blob_chunk:
+                    equal = False
+                    break
+                if not disk_chunk:
+                    break
+        if not equal:
+            proc.terminate()
+        try:
+            proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired as exc:
+            proc.kill()
+            proc.wait()
+            raise GitCollectionError("git_error") from exc
+        if equal and proc.returncode != 0:
+            raise GitCollectionError("git_error")
+    except OSError as exc:
+        proc.kill()
+        proc.wait()
+        raise FileReadError("stream compare failed") from exc
+    finally:
+        if proc.stdout is not None:
+            proc.stdout.close()
+        if proc.stderr is not None:
+            proc.stderr.close()
+    return equal
+
+
 def collect_git_changes(repo: str | Path, base: str = "HEAD") -> GitDiffSnapshot:
     """Collect deduplicated changes between *base* commit and current working tree on disk.
 
     Never lets Git read working-tree file contents (avoiding `.gitattributes` clean filters).
-    Base-side blobs are read via `git ls-tree -r -z` + `git cat-file --batch`; worktree paths
-    come from `git ls-files` and independent `os.lstat` checks for every baseline path, with
-    file contents read directly in Python without following symlinks.
+    Base-side blobs are read via `git ls-tree -r -l -z` + bounded/streamed `git cat-file`;
+    worktree paths come from `git ls-files` (preserving sparse-checkout skip-worktree bits)
+    and independent `os.lstat` checks for every baseline path, with file contents read directly
+    in Python without following symlinks.
     """
     repo_root = validate_repo_root(repo)
     base_commit = resolve_base_commit(repo_root, base)
 
-    ls_tree_proc = _run_git(repo_root, ["ls-tree", "-r", "-z", base_commit])
+    ls_tree_proc = _run_git(repo_root, ["ls-tree", "-r", "-l", "-z", base_commit])
     if ls_tree_proc.returncode != 0:
         raise GitCollectionError("git_error")
 
     tracked_proc = _run_git(repo_root, ["ls-files", "--stage", "-z"])
     if tracked_proc.returncode != 0:
+        raise GitCollectionError("git_error")
+
+    flags_proc = _run_git(repo_root, ["ls-files", "-v", "-z"])
+    if flags_proc.returncode != 0:
         raise GitCollectionError("git_error")
 
     untracked_proc = _run_git(repo_root, ["ls-files", "-z", "-o", "--exclude-standard"])
@@ -523,6 +687,7 @@ def collect_git_changes(repo: str | Path, base: str = "HEAD") -> GitDiffSnapshot
 
     base_entries = _parse_ls_tree_z(ls_tree_proc.stdout)
     tracked_entries = _parse_ls_files_stage_z(tracked_proc.stdout)
+    skip_worktree_paths = _parse_ls_files_skip_worktree_z(flags_proc.stdout)
     untracked_entries = _parse_untracked_z(untracked_proc.stdout)
 
     all_paths = sorted(set(base_entries) | set(tracked_entries) | set(untracked_entries))
@@ -530,18 +695,74 @@ def collect_git_changes(repo: str | Path, base: str = "HEAD") -> GitDiffSnapshot
         rel_path: _inspect_worktree_path(repo_root, rel_path) for rel_path in all_paths
     }
 
-    # Fetch raw base blobs in one batch only for baseline paths that still exist on disk and need content comparison.
-    needed_oids: list[str] = []
+    # Partition baseline paths that require content comparison into bounded small batches vs streaming large files.
+    small_compare_paths: list[tuple[str, str, int]] = []
+    large_compare_paths: set[str] = set()
     for rel_path, tree_entry in base_entries.items():
         wt = inspections[rel_path]
         if tree_entry.obj_type != "blob":
             continue
         if tree_entry.mode in REGULAR_FILE_MODES and wt.kind == "regular":
-            needed_oids.append(tree_entry.oid)
+            mode_matches = os.name == "nt" or wt.mode == tree_entry.mode
+            if not mode_matches:
+                continue
+            if tree_entry.size is not None and wt.size is not None and wt.size != tree_entry.size:
+                continue
+            est_size = tree_entry.size if tree_entry.size is not None else (wt.size or 0)
+            if est_size > _MAX_BATCH_BLOB_BYTES:
+                large_compare_paths.add(rel_path)
+            else:
+                small_compare_paths.append((rel_path, tree_entry.oid, est_size))
         elif tree_entry.mode == "120000" and wt.kind in {"symlink", "regular"}:
-            needed_oids.append(tree_entry.oid)
+            small_compare_paths.append((rel_path, tree_entry.oid, tree_entry.size or 0))
 
-    base_blobs = _read_base_blobs_batch(repo_root, needed_oids)
+    # Compare small candidates in memory-bounded batches so peak memory stays <= _MAX_BATCH_BLOB_BYTES.
+    content_matches: dict[str, bool] = {}
+    batch_items: list[tuple[str, str]] = []
+    batch_bytes = 0
+
+    def _flush_small_batch() -> None:
+        nonlocal batch_items, batch_bytes
+        if not batch_items:
+            return
+        blobs = _read_base_blobs_batch(repo_root, [oid for _, oid in batch_items])
+        for path_item, oid_item in batch_items:
+            wt_item = inspections[path_item]
+            base_item = base_entries[path_item]
+            if wt_item.kind == "regular":
+                try:
+                    disk_bytes = read_worktree_regular_file(repo_root, path_item)
+                except (UnsupportedFileError, FileReadError):
+                    content_matches[path_item] = False
+                else:
+                    content_matches[path_item] = disk_bytes == blobs[oid_item]
+            elif wt_item.kind == "symlink" and base_item.mode == "120000":
+                try:
+                    link_target = os.fsencode(os.readlink(repo_root / Path(*path_item.split("/"))))
+                except OSError:
+                    content_matches[path_item] = False
+                else:
+                    content_matches[path_item] = link_target == blobs[oid_item]
+        batch_items = []
+        batch_bytes = 0
+
+    for rel_path, oid, est_size in small_compare_paths:
+        if batch_items and (
+            batch_bytes + est_size > _MAX_BATCH_BLOB_BYTES or len(batch_items) >= _MAX_BATCH_BLOB_COUNT
+        ):
+            _flush_small_batch()
+        batch_items.append((rel_path, oid))
+        batch_bytes += est_size
+    _flush_small_batch()
+
+    # Stream-compare large files (> _MAX_BATCH_BLOB_BYTES) one by one in bounded 64 KiB chunks.
+    for rel_path in sorted(large_compare_paths):
+        try:
+            content_matches[rel_path] = _stream_compare_worktree_and_blob(
+                repo_root, rel_path, base_entries[rel_path].oid
+            )
+        except (UnsupportedFileError, FileReadError):
+            content_matches[rel_path] = False
 
     entries: list[GitChangeEntry] = []
     for rel_path in all_paths:
@@ -584,8 +805,15 @@ def collect_git_changes(repo: str | Path, base: str = "HEAD") -> GitDiffSnapshot
             )
             continue
 
-        # Path existed in base_commit: reconcile against actual disk state independently of ignore rules.
+        # Path existed in base_commit: reconcile against actual disk state independently of ignore rules,
+        # while preserving sparse-checkout skip-worktree exclusions.
         if wt.kind in {"missing", "ancestor_unsupported"}:
+            if (
+                wt.kind == "missing"
+                and rel_path in skip_worktree_paths
+                and tracked_entry == (base_entry.mode, base_entry.oid)
+            ):
+                continue
             entries.append(
                 GitChangeEntry(
                     path=rel_path,
@@ -599,22 +827,7 @@ def collect_git_changes(repo: str | Path, base: str = "HEAD") -> GitDiffSnapshot
 
         if wt.kind == "regular":
             if base_entry.mode in REGULAR_FILE_MODES:
-                try:
-                    disk_bytes = read_worktree_regular_file(repo_root, rel_path)
-                except (UnsupportedFileError, FileReadError):
-                    entries.append(
-                        GitChangeEntry(
-                            path=rel_path,
-                            change="modified",
-                            base_mode=base_entry.mode,
-                            base_oid=base_entry.oid,
-                            worktree_mode=wt.mode,
-                        )
-                    )
-                    continue
-
-                mode_matches = os.name == "nt" or wt.mode == base_entry.mode
-                if mode_matches and disk_bytes == base_blobs[base_entry.oid]:
+                if content_matches.get(rel_path, False):
                     continue
 
                 entries.append(
@@ -630,12 +843,7 @@ def collect_git_changes(repo: str | Path, base: str = "HEAD") -> GitDiffSnapshot
 
             if base_entry.mode == "120000" and os.name == "nt":
                 # With core.symlinks=false on Windows, Git checks out symlink blobs as regular text files.
-                symlink_disk_bytes: bytes | None = None
-                try:
-                    symlink_disk_bytes = read_worktree_regular_file(repo_root, rel_path)
-                except (UnsupportedFileError, FileReadError):
-                    symlink_disk_bytes = None
-                if symlink_disk_bytes is not None and symlink_disk_bytes == base_blobs[base_entry.oid]:
+                if content_matches.get(rel_path, False):
                     continue
 
             entries.append(
@@ -650,13 +858,8 @@ def collect_git_changes(repo: str | Path, base: str = "HEAD") -> GitDiffSnapshot
             continue
 
         if wt.kind == "symlink":
-            if base_entry.mode == "120000":
-                try:
-                    link_target = os.fsencode(os.readlink(repo_root / Path(*rel_path.split("/"))))
-                except OSError:
-                    link_target = None
-                if link_target is not None and link_target == base_blobs[base_entry.oid]:
-                    continue
+            if base_entry.mode == "120000" and content_matches.get(rel_path, False):
+                continue
             entries.append(
                 GitChangeEntry(
                     path=rel_path,
@@ -723,61 +926,7 @@ def read_base_blob(repo_root: Path, oid: str) -> bytes:
 
 def read_worktree_regular_file(repo_root: Path, rel_path: str) -> bytes:
     """Read raw bytes of a regular file inside *repo_root* without following any symlinks."""
-    if not _SAFE_REL_PATH_RE.fullmatch(rel_path):
-        raise UnsupportedFileError("unsafe relative path")
-
-    parts = rel_path.split("/")
-    if any(part in {"", ".", ".."} for part in parts):
-        raise UnsupportedFileError("unsafe relative path")
-
-    resolved_root = repo_root.resolve()
-    current = resolved_root
-    is_junction = getattr(os.path, "isjunction", None)
-    for part in parts[:-1]:
-        current = current / part
-        try:
-            st = os.lstat(current)
-        except OSError as exc:
-            raise FileReadError("parent stat failed") from exc
-        if stat.S_ISLNK(st.st_mode) or (callable(is_junction) and is_junction(current)) or not stat.S_ISDIR(st.st_mode):
-            raise UnsupportedFileError("non-directory or symlink parent")
-
-    target = current / parts[-1]
-    try:
-        target_stat = os.lstat(target)
-    except OSError as exc:
-        raise FileReadError("target stat failed") from exc
-
-    if stat.S_ISLNK(target_stat.st_mode) or (callable(is_junction) and is_junction(target)):
-        raise UnsupportedFileError("symlink target")
-    if not stat.S_ISREG(target_stat.st_mode):
-        raise UnsupportedFileError("non-regular target")
-
-    try:
-        resolved_parent = target.parent.resolve()
-        if not resolved_parent.is_relative_to(resolved_root):
-            raise UnsupportedFileError("path escapes repository")
-    except OSError as exc:
-        raise FileReadError("parent resolve failed") from exc
-
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
-    try:
-        fd = os.open(target, flags)
-    except OSError as exc:
-        if exc.errno == errno.ELOOP:
-            raise UnsupportedFileError("symlink target") from exc
-        raise FileReadError("file open failed") from exc
-
-    try:
-        fd_stat = os.fstat(fd)
-    except OSError as exc:
-        os.close(fd)
-        raise FileReadError("file fstat failed") from exc
-
-    if not stat.S_ISREG(fd_stat.st_mode):
-        os.close(fd)
-        raise UnsupportedFileError("non-regular target")
-
+    fd = _open_worktree_regular_file_fd(repo_root, rel_path)
     try:
         with os.fdopen(fd, "rb") as handle:
             return handle.read()

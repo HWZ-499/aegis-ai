@@ -31,7 +31,13 @@ from ..ai import (
     build_default_gateway,
     resolve_fallback_order,
 )
-from .local_fix import _build_local_cpp_fix_replacement, _coerce_line_number, is_cpp_context
+from .local_fix import (
+    _build_framework_fix_guidance,
+    _build_local_cpp_fix_replacement,
+    _coerce_char_offset,
+    _coerce_line_number,
+    is_cpp_context,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -884,6 +890,13 @@ class AIAnalyzer:
         if fix_guidance:
             lines += ["", "## 修复指引", fix_guidance]
 
+        start_line_hint = finding.get("start_line") or vuln_line
+        end_line_hint = finding.get("end_line") or vuln_line
+        start_char_hint = finding.get("start_character")
+        end_char_hint = finding.get("end_character")
+        start_char_json = start_char_hint if isinstance(start_char_hint, int) else 0
+        end_char_json = end_char_hint if isinstance(end_char_hint, int) else 0
+
         lines += [
             "",
             "## 要求",
@@ -893,14 +906,16 @@ class AIAnalyzer:
             '  "confidence": 0.85,',
             '  "risk_level": "High",',
             '  "explanation": "简短解释漏洞原因（1-2句）",',
-            f'  "fix_start_line": {finding.get("start_line") or vuln_line},',
-            f'  "fix_end_line": {finding.get("end_line") or vuln_line},',
-            '  "fixed_code": "只包含 fix_start_line 到 fix_end_line 的替换代码；保留原缩进，不要返回整个文件或整个函数",',
+            f'  "fix_start_line": {start_line_hint},',
+            f'  "fix_start_character": {start_char_json},',
+            f'  "fix_end_line": {end_line_hint},',
+            f'  "fix_end_character": {end_char_json},',
+            '  "fixed_code": "仅包含精确 AST 节点范围 [fix_start_line:fix_start_character, fix_end_line:fix_end_character] 的替换代码；不要包含该节点前的行首缩进或同行其他语句，不要做整行替换，也不要返回整个文件或整个函数",',
             '  "fix_description": "一句话说明修复思路"',
             "}",
             "",
-            "fixed_code 必须是可直接替换上述行号范围的安全代码。如果需要替换多行，请同时扩大 "
-            "fix_start_line/fix_end_line；不要只给自然语言建议。",
+            "契约：fixed_code 必须与 [fix_start_line:fix_start_character, fix_end_line:fix_end_character] "
+            "（1-based 行号，0-based UTF-16 列号）对应的精确 AST 节点一一对应，不得做整行替换或包含节点外的缩进与兄弟语句。",
         ]
 
         return "\n".join(lines)
@@ -961,6 +976,18 @@ class AIAnalyzer:
         if start_line is not None and end_line is not None and end_line < start_line:
             end_line = start_line
 
+        finding_start_line = _coerce_line_number(finding.get("start_line") or finding.get("line"), None)
+        finding_end_line = _coerce_line_number(finding.get("end_line") or finding.get("line"), None)
+        same_line_bounds = start_line == finding_start_line and end_line == finding_end_line
+        start_char = _coerce_char_offset(
+            parsed.get("fix_start_character"),
+            finding.get("start_character") if same_line_bounds else None,
+        )
+        end_char = _coerce_char_offset(
+            parsed.get("fix_end_character"),
+            finding.get("end_character") if same_line_bounds else None,
+        )
+
         result = AIAnalysisResult(
             is_true_positive=not bool(parsed.get("is_false_positive", False)),
             confidence=confidence,
@@ -971,6 +998,8 @@ class AIAnalyzer:
             fixed_code=fixed_code,
             fix_start_line=start_line,
             fix_end_line=end_line,
+            fix_start_character=start_char,
+            fix_end_character=end_char,
         )
         if result.fixed_code is None:
             result.error_code = "no_applicable_fix"
@@ -992,20 +1021,19 @@ class AIAnalyzer:
         needs_review = sum(1 for _, r in results if r.requires_review)
         failed_count = sum(1 for _, r in results if r.status == "failed")
         completed_count = sum(1 for _, r in results if r.status == "complete")
+        skipped_count = sum(1 for _, r in results if r.status == "skipped")
         providers_used = sorted({r.provider_used for _, r in results if r.provider_used})
 
-        # 按风险等级统计
         by_risk: dict[str, int] = {}
         for _, result in results:
-            level = result.risk_level
-            by_risk[level] = by_risk.get(level, 0) + 1
+            by_risk[result.risk_level] = by_risk.get(result.risk_level, 0) + 1
 
         if failed_count > 0 and completed_count == 0:
-            ai_status = "failed"
-            note = "AI 复核未执行"
+            ai_status, note = "failed", "AI 复核未执行"
         elif failed_count > 0:
-            ai_status = "partial"
-            note = "部分 AI 复核未执行"
+            ai_status, note = "partial", "部分 AI 复核未执行"
+        elif completed_count == 0:
+            ai_status, note = "skipped", "AI 复核未执行（无符合条件的待复核发现）"
         else:
             ai_status = "complete"
             note = f"实际使用提供商: {', '.join(providers_used)}" if providers_used else ""
@@ -1016,6 +1044,7 @@ class AIAnalyzer:
             "total_analyzed": total,
             "completed_count": completed_count,
             "failed_count": failed_count,
+            "skipped_count": skipped_count,
             "providers_used": providers_used,
             "true_positives": true_positives,
             "likely_false_positives": total - true_positives,
@@ -1023,90 +1052,6 @@ class AIAnalyzer:
             "by_risk_level": by_risk,
             "ai_enabled": self.enabled,
         }
-
-
-def _build_framework_fix_guidance(vuln_type: str, framework_hints: list[str]) -> str:
-    """
-    根据漏洞类型和检测到的框架，生成具体的修复指引字符串。
-
-    Args:
-        vuln_type: 漏洞类型（如 SQL_INJECTION）
-        framework_hints: 框架标签列表（如 ['mysql2', 'express']）
-
-    Returns:
-        修复指引字符串，供 prompt 注入使用
-    """
-    hints_lower = [h.lower() for h in framework_hints]
-
-    if vuln_type == "SQL_INJECTION":
-        if "mysql2" in hints_lower:
-            return (
-                "使用 mysql2 参数化查询：`connection.execute('SELECT * FROM t WHERE id = ?', [id])`，"
-                "或 `connection.query('...WHERE id = ?', [id], callback)`。"
-                "禁止字符串拼接 SQL。"
-            )
-        if "sequelize" in hints_lower:
-            return (
-                "使用 Sequelize 参数化：`Model.findAll({ where: { id: value } })` "
-                "或原始查询 `sequelize.query('...WHERE id = :id', { replacements: { id } })`。"
-            )
-        if any(k in hints_lower for k in ("pymysql", "psycopg2")):
-            return (
-                "使用参数化查询：`cursor.execute('SELECT * FROM t WHERE id = %s', (id,))`。"
-                "禁止 f-string/format 拼接 SQL。"
-            )
-        if "sqlalchemy" in hints_lower or "django-orm" in hints_lower:
-            return (
-                "使用 ORM 查询（filter/where）代替原始 SQL。"
-                "若必须用原始 SQL，使用 `text('... WHERE id = :id').bindparams(id=val)`。"
-            )
-        return "使用参数化查询（Prepared Statements），禁止字符串拼接 SQL。"
-
-    if vuln_type == "NOSQL_INJECTION":
-        if "mongoose" in hints_lower:
-            return (
-                "使用 Mongoose 查询前对操作符字段进行类型检查："
-                "`if (typeof id !== 'string') throw new Error()`，"
-                "再传入 `Model.findOne({ _id: id })`。避免直接传入未验证的对象。"
-            )
-        if "mongodb" in hints_lower:
-            return (
-                "对查询字段做严格类型检查（string/ObjectId），"
-                "禁止将用户对象直接作为查询条件，防止 `$where`/`$ne` 注入。"
-            )
-        return "对 NoSQL 查询参数做严格类型检查，避免将用户输入对象直接作为查询条件。"
-
-    if vuln_type == "XSS":
-        if "express" in hints_lower:
-            return "服务端：用 `he.encode()` 或 `DOMPurify.sanitize()` 净化输出；前端避免 `innerHTML`，改用 `textContent`。"
-        return "对所有输出进行 HTML 实体编码，禁止使用 `innerHTML` 直接插入用户数据。"
-
-    if vuln_type == "RCE_COMMAND_EXEC":
-        return (
-            "避免 `eval`/`exec`/`child_process.exec`；若必须执行命令，使用 `child_process.execFile` 加白名单参数数组。"
-        )
-
-    if vuln_type == "PATH_TRAVERSAL":
-        return "使用 `path.resolve()` 规范化路径后，断言其以允许的根目录开头（`startsWith(allowedBase)`）。"
-
-    if vuln_type == "SSRF":
-        return (
-            "对目标 URL 进行严格校验：1) 解析 URL 获取主机名；2) 使用白名单限制允许访问的域名；"
-            "3) 拒绝访问私有 IP 段（127.x.x.x、10.x.x.x、172.16-31.x.x、169.254.x.x）；"
-            "4) 仅允许 http/https 协议。Python 示例：使用 `ipaddress` 模块校验解析后的 IP。"
-        )
-
-    if vuln_type == "BUFFER_OVERFLOW":
-        return (
-            "C/C++ 固定字符数组写入必须限制目标容量。"
-            "对 `strcpy(dst, src)`，若 `dst` 是可见的 `char[N]` 数组或结构体数组成员，"
-            "返回两行替换代码：`strncpy(dst, src, sizeof(dst) - 1);` "
-            "以及 `dst[sizeof(dst) - 1] = '\\0';`。"
-            "对 `cin >> buffer`，使用带宽度限制的读取方式，或扩大替换范围补充必要 include。"
-            "不要继续使用 `strcpy`、`gets` 或不带宽度限制的 `cin >>`。"
-        )
-
-    return ""
 
 
 # 便捷函数

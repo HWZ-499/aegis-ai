@@ -18,6 +18,7 @@ _project_root = _current_dir.parent.parent.parent  # aegis-ai-core
 if str(_project_root) not in sys.path:
     sys.path.insert(0, str(_project_root))
 
+from src.analysis.base.encoding_utils import split_source_lines
 from src.scanner.git_changes import (
     REGULAR_FILE_MODES,
     FileEncodingError,
@@ -135,8 +136,8 @@ class IncrementalScanner:
         except (FileReadError, FileEncodingError, UnsupportedFileError):
             return set()
 
-        before_lines = before_text.splitlines()
-        after_lines = after_text.splitlines()
+        before_lines = split_source_lines(before_text, normalize_cr=True)
+        after_lines = split_source_lines(after_text, normalize_cr=True)
         matcher = difflib.SequenceMatcher(a=before_lines, b=after_lines)
         changed_lines: set[int] = set()
         for tag, _i1, _i2, j1, j2 in matcher.get_opcodes():

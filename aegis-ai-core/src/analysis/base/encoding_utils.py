@@ -10,6 +10,47 @@ Rule:
 
 from __future__ import annotations
 
+import re
+
+_UNIVERSAL_LINES_KEEPENDS_RE = re.compile(r"[^\r\n]*(?:\r\n|\n|\r)|[^\r\n]+")
+
+
+def normalize_source_newlines(source: str) -> str:
+    """Normalize CRLF/CR to LF without splitting on \\f, \\v, \\x85, \\u2028, or \\u2029."""
+    return source.replace("\r\n", "\n").replace("\r", "\n")
+
+
+def split_source_lines(
+    source: str,
+    *,
+    keepends: bool = False,
+    normalize_cr: bool = False,
+) -> list[str]:
+    """Split source on newline boundaries without treating \\f, \\v, \\x85, \\u2028, or \\u2029 as line breaks.
+
+    - With ``normalize_cr=False`` (default), splits strictly on ``\\n`` (stripping a single trailing ``\\r``
+      from ``\\r\\n`` when ``keepends=False``), matching Tree-sitter's exact row boundaries.
+    - With ``normalize_cr=True``, splits on ``\\r\\n``, ``\\n``, and standalone ``\\r`` (matching
+      ``ProjectScanner._read_source_file()`` and Python's universal newlines). When ``keepends=True``,
+      original newline sequences (including 2-char ``\\r\\n``) are preserved verbatim so character offsets
+      into ``source`` remain exact.
+    """
+    if not source:
+        return []
+    if normalize_cr and keepends:
+        return _UNIVERSAL_LINES_KEEPENDS_RE.findall(source)
+    text = normalize_source_newlines(source) if normalize_cr else source
+    raw_parts = text.split("\n")
+    has_trailing_nl = text.endswith("\n")
+    if has_trailing_nl:
+        raw_parts.pop()
+    if keepends:
+        last_idx = len(raw_parts) - 1
+        return [f"{part}\n" if (idx < last_idx or has_trailing_nl) else part for idx, part in enumerate(raw_parts)]
+    if normalize_cr:
+        return raw_parts
+    return [part[:-1] if part.endswith("\r") else part for part in raw_parts]
+
 
 def slice_utf8_bytes(source_bytes: bytes, start_byte: int, end_byte: int) -> str:
     """Slice UTF-8 encoded source bytes safely and decode to ``str``."""
@@ -78,6 +119,8 @@ __all__ = [
     "byte_offset_to_char_offset",
     "char_col_to_utf16_col",
     "line_utf16_length",
+    "normalize_source_newlines",
     "slice_utf8_bytes",
+    "split_source_lines",
     "utf16_col_to_char_col",
 ]

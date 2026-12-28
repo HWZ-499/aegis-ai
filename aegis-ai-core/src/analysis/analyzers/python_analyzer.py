@@ -80,6 +80,28 @@ def _iter_ast_nodes_with_stmt_span(
     return ordered
 
 
+def _resolve_finding_ast_span(
+    node: ast.AST,
+    stmt_span: tuple[int, int, int, int | None] | None,
+) -> tuple[int, int, int, int] | None:
+    """Resolve an exact UTF-8 byte AST span for a visited Python node (preferring the sink node itself)."""
+    if not hasattr(node, "body") and not hasattr(node, "cases"):
+        lineno = getattr(node, "lineno", None)
+        col = getattr(node, "col_offset", None)
+        end_lineno = getattr(node, "end_lineno", None)
+        end_col = getattr(node, "end_col_offset", None)
+        if (
+            isinstance(lineno, int)
+            and isinstance(col, int)
+            and isinstance(end_lineno, int)
+            and isinstance(end_col, int)
+        ):
+            return (lineno, col, end_lineno, end_col)
+    if stmt_span is not None and stmt_span[3] is not None:
+        return (stmt_span[0], stmt_span[1], stmt_span[2], stmt_span[3])
+    return None
+
+
 # Tree-sitter 导入（Python 分析器也需要它来运行 TaintAnalyzer）
 try:
     from tree_sitter import Parser
@@ -103,7 +125,7 @@ class PythonAnalyzer:
         if _TREE_SITTER_AVAILABLE:
             self._ts_parser = get_thread_parser("python")
 
-    def analyze(self, code: str, file_path: Path) -> list[dict]:
+    def analyze(self, code: str, file_path: Path, *, position_aware_dedup: bool = False) -> list[dict]:
         """
         对单个 Python 文件执行分析。
 
@@ -118,6 +140,7 @@ class PythonAnalyzer:
         context = AnalysisContext(
             file_path=file_path,
             language="python",
+            _position_aware_dedup=position_aware_dedup,
         )
         # 将源码放入 extras，方便行级/混合规则使用
         context.extras["source"] = code
@@ -164,10 +187,21 @@ class PythonAnalyzer:
             rule.before_file(context)
 
         # 5. 统一遍历 AST 节点
-        for node in ast.walk(stdlib_tree):
-            for rule in self.rules:
-                # 规则内部自行判断关心哪些节点
-                rule.visit(node, context)
+        if position_aware_dedup:
+            try:
+                for node, stmt_span in _iter_ast_nodes_with_stmt_span(stdlib_tree):
+                    context._current_node_span = stmt_span
+                    context._current_finding_span = _resolve_finding_ast_span(node, stmt_span)
+                    for rule in self.rules:
+                        rule.visit(node, context)
+            finally:
+                context._current_node_span = None
+                context._current_finding_span = None
+        else:
+            for node in ast.walk(stdlib_tree):
+                for rule in self.rules:
+                    # 规则内部自行判断关心哪些节点
+                    rule.visit(node, context)
 
         # 6. after_file 钩子（适合行级规则或需要全局视角的规则）
         for rule in self.rules:

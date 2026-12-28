@@ -55,7 +55,14 @@ class JavaScriptAnalyzer:
             self._js_parser = get_thread_parser("javascript")
             self._ts_parser = get_thread_parser("typescript")
 
-    def analyze(self, code: str, file_path: Path, language: str = "javascript") -> list[dict]:
+    def analyze(
+        self,
+        code: str,
+        file_path: Path,
+        language: str = "javascript",
+        *,
+        position_aware_dedup: bool = False,
+    ) -> list[dict]:
         """
         对单个 JS/TS 文件执行分析。
 
@@ -72,6 +79,7 @@ class JavaScriptAnalyzer:
         context = AnalysisContext(
             file_path=file_path,
             language=lang,
+            _position_aware_dedup=position_aware_dedup,
         )
         # 将源码放入 extras，方便行级/混合规则使用
         context.extras["source"] = code
