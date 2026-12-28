@@ -102,13 +102,13 @@ def _tree_sitter_parse(source: str, language: str) -> Any | None:
         return None
     try:
         parser = get_thread_parser(lang_key)
-    except Exception:  # Boundary: optional grammar availability
+    except (RuntimeError, ValueError, OSError):
         return None
     if parser is None:
         return None
     try:
         return parser.parse(source.encode("utf-8"))
-    except Exception:  # Boundary: parser runtime failure
+    except (RuntimeError, ValueError, TypeError):
         return None
 
 
@@ -266,7 +266,7 @@ def validate_applicable_fix(
     try:
         before_findings = analyze_source(source, file_path, language=lang)
         after_findings = analyze_source(updated_source, file_path, language=lang)
-    except Exception as exc:  # Boundary: scanner failure must reject apply
+    except (RuntimeError, ValueError, KeyError, TypeError, OSError) as exc:
         logger.debug("Fix re-scan verification failed for %s: %s", file_path, exc)
         return FixValidationResult(
             applicable=False,
