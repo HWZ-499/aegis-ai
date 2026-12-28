@@ -1,8 +1,14 @@
 """AI provider configuration resolution.
 
-Resolution order is explicit constructor values, process environment, then
-`.env` values. API keys remain environment/.env only so editors do not need to
-store secrets in workspace settings.
+Resolution order for sensitive AI settings (provider, endpoints, API keys, models):
+1. Explicit constructor arguments
+2. Process environment variables (`os.environ`)
+3. User-level config file (`~/.config/aegis/.env`, `~/.aegis/.env`, `%APPDATA%/aegis/.env`,
+   or explicit `AEGIS_USER_ENV_FILE` / non-workspace `AEGIS_ENV_FILE`)
+
+Workspace `.env` files are treated as untrusted repository content and are filtered
+through an explicit whitelist of non-sensitive keys only (`WORKSPACE_DOTENV_ALLOWED_KEYS`).
+They can NEVER override `provider`, `base_url`, `api_key`, `model`, or fallback order.
 """
 
 from __future__ import annotations
@@ -24,12 +30,25 @@ PROVIDER_DEFAULT_MODELS: dict[str, str] = {
     "custom": "gpt-4o-mini",
 }
 
+#: Strict whitelist of non-sensitive settings that may be read from a workspace `.env`.
+#: Sensitive network/auth settings (endpoints, providers, API keys, models, fallback order)
+#: are NEVER permitted from workspace `.env`.
+WORKSPACE_DOTENV_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {
+        "AI_TIMEOUT",
+        "AI_REQUEST_TIMEOUT",
+        "LOG_LEVEL",
+    }
+)
+
 _CONFIG_KEYS = {
     "AI_PROVIDER",
     "AI_PROVIDER_FALLBACK_ORDER",
     "AI_BASE_URL",
     "AI_API_KEY",
     "AI_MODEL",
+    "AI_TIMEOUT",
+    "AI_REQUEST_TIMEOUT",
     "DEEPSEEK_API_KEY",
     "DEEPSEEK_BASE_URL",
     "DEEPSEEK_MODEL",
@@ -42,28 +61,82 @@ _CONFIG_KEYS = {
 }
 
 
-def _resolve_env_file() -> Path | None:
-    explicit = os.getenv("AEGIS_ENV_FILE")
+def _is_within_path(candidate: Path, root: Path) -> bool:
+    try:
+        candidate.resolve().relative_to(root.resolve())
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def _user_config_candidates() -> list[Path]:
+    home = Path.home()
     candidates = [
-        Path(explicit).expanduser() if explicit else None,
-        Path.cwd() / ".env",
-        Path(__file__).resolve().parents[2] / ".env",
+        home / ".config" / "aegis" / ".env",
+        home / ".aegis" / ".env",
     ]
-    for candidate in candidates:
-        if candidate and candidate.is_file():
+    appdata = os.getenv("APPDATA")
+    if appdata:
+        candidates.append(Path(appdata) / "aegis" / ".env")
+    return candidates
+
+
+def _resolve_user_env_file() -> Path | None:
+    """Resolve user-level config file, rejecting any file located inside the active workspace."""
+    cwd = Path.cwd()
+    explicit_user = os.getenv("AEGIS_USER_ENV_FILE")
+    if explicit_user:
+        candidate = Path(explicit_user).expanduser()
+        if candidate.is_file() and not _is_within_path(candidate, cwd):
+            return candidate
+
+    explicit = os.getenv("AEGIS_ENV_FILE")
+    if explicit:
+        candidate = Path(explicit).expanduser()
+        if candidate.is_file() and not _is_within_path(candidate, cwd):
+            return candidate
+
+    for candidate in _user_config_candidates():
+        if candidate.is_file():
             return candidate
     return None
 
 
-def _load_dotenv_config() -> Mapping[str, str]:
-    env_file = _resolve_env_file()
+def _resolve_workspace_env_file() -> Path | None:
+    candidate = Path.cwd() / ".env"
+    if candidate.is_file():
+        return candidate
+    return None
+
+
+def _read_dotenv_file(env_file: Path | None) -> dict[str, str]:
     if env_file is None:
         return {}
     return {key: value for key, value in dotenv_values(env_file).items() if value is not None and isinstance(key, str)}
 
 
-def _value_from_sources(key: str, dotenv_config: Mapping[str, str]) -> str | None:
-    for source in (os.environ, dotenv_config):
+def _load_user_dotenv_config() -> Mapping[str, str]:
+    return _read_dotenv_file(_resolve_user_env_file())
+
+
+def _load_workspace_dotenv_config() -> Mapping[str, str]:
+    """Load ONLY whitelisted non-sensitive keys from workspace `.env`."""
+    raw = _read_dotenv_file(_resolve_workspace_env_file())
+    if not raw:
+        return {}
+    allowed_names = WORKSPACE_DOTENV_ALLOWED_KEYS | {f"AEGIS_{key}" for key in WORKSPACE_DOTENV_ALLOWED_KEYS}
+    return {key: value for key, value in raw.items() if key in allowed_names}
+
+
+def _value_from_sources(
+    key: str,
+    user_dotenv: Mapping[str, str],
+    workspace_dotenv: Mapping[str, str],
+) -> str | None:
+    sources: list[Mapping[str, str]] = [os.environ, user_dotenv]
+    if key in WORKSPACE_DOTENV_ALLOWED_KEYS:
+        sources.append(workspace_dotenv)
+    for source in sources:
         value = source.get(key)
         if value:
             return value
@@ -74,10 +147,11 @@ def _value_from_sources(key: str, dotenv_config: Mapping[str, str]) -> str | Non
 
 
 def _collect_config_values() -> dict[str, str]:
-    dotenv_config = _load_dotenv_config()
+    user_dotenv = _load_user_dotenv_config()
+    workspace_dotenv = _load_workspace_dotenv_config()
     values: dict[str, str] = {}
     for key in _CONFIG_KEYS:
-        value = _value_from_sources(key, dotenv_config)
+        value = _value_from_sources(key, user_dotenv, workspace_dotenv)
         if value is not None:
             values[key] = value
     return values

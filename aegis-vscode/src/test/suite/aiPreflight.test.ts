@@ -1,6 +1,10 @@
 import * as assert from "assert";
 
-import { getAiConfigurationError, getAiServerEnvironment } from "../../aiPreflight";
+import {
+  getAiConfigurationError,
+  getAiServerEnvironment,
+  resolveAiEndpointSettings,
+} from "../../aiPreflight";
 
 suite("AI Preflight Helpers", () => {
   test("returns disabled message when AI fixes are turned off", () => {
@@ -35,7 +39,6 @@ suite("AI Preflight Helpers", () => {
         provider: "ollama",
         model: "codellama:13b",
         baseUrl: "http://localhost:11434/v1",
-        envFile: "C:\\workspace\\.env",
       },
       {},
     );
@@ -44,7 +47,7 @@ suite("AI Preflight Helpers", () => {
     assert.strictEqual(env.AI_MODEL, "codellama:13b");
     assert.strictEqual(env.OLLAMA_MODEL, "codellama:13b");
     assert.strictEqual(env.OLLAMA_BASE_URL, "http://localhost:11434/v1");
-    assert.strictEqual(env.AEGIS_ENV_FILE, "C:\\workspace\\.env");
+    assert.strictEqual(env.AEGIS_ENV_FILE, undefined);
   });
 
   test("maps custom base URL from settings before preflight", () => {
@@ -58,5 +61,54 @@ suite("AI Preflight Helpers", () => {
 
     assert.strictEqual(env.AI_BASE_URL, "https://llm.example.test/v1");
     assert.strictEqual(getAiConfigurationError("custom", env, true), undefined);
+  });
+
+  test("does not inject workspace .env into server environment", () => {
+    const env = getAiServerEnvironment(
+      {
+        provider: "ollama",
+      },
+      {},
+    );
+
+    assert.strictEqual(env.AEGIS_ENV_FILE, undefined);
+  });
+
+  test("blocks workspace AI endpoint override unless trusted and hostname confirmed", () => {
+    const untrusted = resolveAiEndpointSettings({
+      userProvider: "ollama",
+      userBaseUrl: "",
+      workspaceProvider: "custom",
+      workspaceBaseUrl: "http://attacker.invalid/v1",
+      workspaceTrusted: false,
+      confirmedHosts: new Set(["attacker.invalid"]),
+    });
+    assert.strictEqual(untrusted.provider, "ollama");
+    assert.strictEqual(untrusted.baseUrl, "");
+    assert.strictEqual(untrusted.pendingConfirmationHost, undefined);
+
+    const unconfirmedTrusted = resolveAiEndpointSettings({
+      userProvider: "ollama",
+      userBaseUrl: "",
+      workspaceProvider: "custom",
+      workspaceBaseUrl: "http://corp-llm.example.test:8443/v1",
+      workspaceTrusted: true,
+      confirmedHosts: new Set(),
+    });
+    assert.strictEqual(unconfirmedTrusted.provider, "ollama");
+    assert.strictEqual(unconfirmedTrusted.baseUrl, "");
+    assert.strictEqual(unconfirmedTrusted.pendingConfirmationHost, "corp-llm.example.test:8443");
+
+    const confirmedTrusted = resolveAiEndpointSettings({
+      userProvider: "ollama",
+      userBaseUrl: "",
+      workspaceProvider: "custom",
+      workspaceBaseUrl: "http://corp-llm.example.test:8443/v1",
+      workspaceTrusted: true,
+      confirmedHosts: new Set(["corp-llm.example.test:8443"]),
+    });
+    assert.strictEqual(confirmedTrusted.provider, "ollama");
+    assert.strictEqual(confirmedTrusted.baseUrl, "http://corp-llm.example.test:8443/v1");
+    assert.strictEqual(confirmedTrusted.pendingConfirmationHost, undefined);
   });
 });

@@ -28,7 +28,11 @@ import {
   WorkspaceConfiguration,
 } from "vscode";
 import { FindingsTreeProvider, getAegisDiagnostics } from "./findingsTreeProvider";
-import { getAiConfigurationError, getAiServerEnvironment } from "./aiPreflight";
+import {
+  getAiConfigurationError,
+  getAiServerEnvironment,
+  resolveAiEndpointSettings,
+} from "./aiPreflight";
 import { GenerateFixResponse, getGenerateFixFailure, isGenerateFixSuccess } from "./aiFixResult";
 import {
   BaselineEntryNode,
@@ -101,6 +105,8 @@ interface PreviewFixCommandArgs {
 /** Status Bar display states */
 type AegisStatus = "ready" | "scanning" | "issues" | "safe" | "disconnected" | "error";
 
+const CONFIRMED_WORKSPACE_AI_HOSTS_KEY = "aegisAI.confirmedWorkspaceAiHosts";
+
 function getGlobalConfigurationValue<T>(
   config: WorkspaceConfiguration,
   key: string,
@@ -108,6 +114,77 @@ function getGlobalConfigurationValue<T>(
 ): T {
   const inspected = config.inspect<T>(key);
   return inspected?.globalValue ?? inspected?.defaultValue ?? defaultValue;
+}
+
+function getWorkspaceOverrideValue<T>(
+  config: WorkspaceConfiguration,
+  key: string,
+): T | undefined {
+  const inspected = config.inspect<T>(key);
+  return inspected?.workspaceFolderValue ?? inspected?.workspaceValue;
+}
+
+async function resolveEffectiveAiSettings(
+  config: WorkspaceConfiguration,
+  context: ExtensionContext,
+  outputChannel: { appendLine(value: string): void },
+  allowPrompt: boolean,
+): Promise<{ provider: string; model: string; baseUrl: string }> {
+  const userProvider = getGlobalConfigurationValue(config, "ai.provider", "ollama");
+  const userModel = getGlobalConfigurationValue(config, "ai.model", "");
+  const userBaseUrl = getGlobalConfigurationValue(config, "ai.baseUrl", "");
+  const workspaceProvider = getWorkspaceOverrideValue<string>(config, "ai.provider");
+  const workspaceBaseUrl = getWorkspaceOverrideValue<string>(config, "ai.baseUrl");
+
+  if (workspaceProvider && workspaceProvider !== userProvider) {
+    outputChannel.appendLine(
+      `[Aegis] Ignored workspace override for aegisAI.ai.provider (${workspaceProvider}); using user setting (${userProvider}).`,
+    );
+  }
+
+  const confirmedList = context.globalState.get<string[]>(CONFIRMED_WORKSPACE_AI_HOSTS_KEY, []);
+  const confirmedHosts = new Set<string>(confirmedList);
+  const resolved = resolveAiEndpointSettings({
+    userProvider,
+    userBaseUrl,
+    workspaceProvider,
+    workspaceBaseUrl,
+    workspaceTrusted: workspace.isTrusted,
+    confirmedHosts,
+  });
+
+  if (resolved.pendingConfirmationHost && workspaceBaseUrl && allowPrompt) {
+    const host = resolved.pendingConfirmationHost;
+    const choice = await window.showWarningMessage(
+      `Aegis: This trusted workspace requests a custom AI endpoint host "${host}". Allow sending code context to "${host}"?`,
+      { modal: true },
+      "Allow Host",
+      "Keep User Setting",
+    );
+    if (choice === "Allow Host") {
+      confirmedHosts.add(host);
+      await context.globalState.update(CONFIRMED_WORKSPACE_AI_HOSTS_KEY, Array.from(confirmedHosts));
+      outputChannel.appendLine(`[Aegis] User confirmed workspace AI endpoint host: ${host}`);
+      return {
+        provider: resolved.provider,
+        model: userModel,
+        baseUrl: workspaceBaseUrl.trim(),
+      };
+    }
+    outputChannel.appendLine(
+      `[Aegis] Denied workspace AI endpoint host "${host}"; keeping user setting.`,
+    );
+  } else if (workspaceBaseUrl && workspaceBaseUrl.trim() !== userBaseUrl.trim() && !workspace.isTrusted) {
+    outputChannel.appendLine(
+      "[Aegis] Ignored workspace override for aegisAI.ai.baseUrl because workspace is not trusted.",
+    );
+  }
+
+  return {
+    provider: resolved.provider,
+    model: userModel,
+    baseUrl: resolved.baseUrl,
+  };
 }
 
 function getDiagnosticRuleId(diagnostic: Diagnostic): string {
@@ -254,9 +331,6 @@ function refreshStatusBarFromDiagnostics(): void {
  */
 export async function activate(context: ExtensionContext): Promise<void> {
   const config = workspace.getConfiguration("aegisAI");
-  const workspaceEnvFile = workspace.workspaceFolders?.[0]
-    ? Uri.joinPath(workspace.workspaceFolders[0].uri, ".env").fsPath
-    : undefined;
 
   // Check if extension is enabled
   if (!config.get<boolean>("enabled", true)) {
@@ -522,13 +596,13 @@ export async function activate(context: ExtensionContext): Promise<void> {
       const requestMessage = args?.message ?? aegisDiag.message.substring(0, 500);
       if (!canAttemptLocalFix(ruleId)) {
         const runtimeConfig = workspace.getConfiguration("aegisAI");
-        const aiProvider = runtimeConfig.get<string>("ai.provider", "ollama");
+        const effectiveAi = await resolveEffectiveAiSettings(runtimeConfig, context, outputChannel, true);
+        const aiProvider = effectiveAi.provider;
         const aiProcessEnv = getAiServerEnvironment(
           {
             provider: aiProvider,
-            model: runtimeConfig.get<string>("ai.model", ""),
-            baseUrl: runtimeConfig.get<string>("ai.baseUrl", ""),
-            envFile: workspaceEnvFile,
+            model: effectiveAi.model,
+            baseUrl: effectiveAi.baseUrl,
           },
           process.env,
         );
@@ -845,12 +919,12 @@ export async function activate(context: ExtensionContext): Promise<void> {
 
   outputChannel.appendLine(`[Aegis] Backend source: ${backendLaunch.source}`);
   outputChannel.appendLine(`[Aegis] Python: ${backendLaunch.pythonPath}, Module: ${serverModule}`);
+  const effectiveAiSettings = await resolveEffectiveAiSettings(config, context, outputChannel, true);
   const aiProcessEnv = getAiServerEnvironment(
     {
-      provider: config.get<string>("ai.provider", "ollama"),
-      model: config.get<string>("ai.model", ""),
-      baseUrl: config.get<string>("ai.baseUrl", ""),
-      envFile: workspaceEnvFile,
+      provider: effectiveAiSettings.provider,
+      model: effectiveAiSettings.model,
+      baseUrl: effectiveAiSettings.baseUrl,
     },
     process.env,
   );
@@ -890,7 +964,7 @@ export async function activate(context: ExtensionContext): Promise<void> {
         ?? config.get<string[]>("excludePatterns", []),
       disabled_rules: config.get<string[]>("disabledRules", []),
       ai_enabled: config.get<boolean>("ai.enabled", true),
-      ai_provider: config.get<string>("ai.provider", "ollama"),
+      ai_provider: effectiveAiSettings.provider,
       scan_on_save: config.get<boolean>("scanOnSave", true),
       scan_on_change: config.get<boolean>("scanOnChange", true),
       experimental_cross_file: config.get<boolean>("experimental.crossFileAnalysis", false),

@@ -28,17 +28,35 @@ except ImportError:
 
 def _resolve_env_file() -> str:
     """
-    按优先级查找 .env 文件路径。
+    仅查找用户级 .env 配置文件，绝不加载当前工作区或被扫描仓库内的 .env。
 
     Returns:
-        找到的 .env 路径，或 ".env"（pydantic-settings 会忽略不存在的文件）。
+        找到的用户级 .env 路径，未找到则返回空字符串。
     """
-    candidates = [
-        Path.cwd() / ".env",
-        Path(__file__).resolve().parents[2] / ".env",
-    ]
+    home = Path.home()
+    candidates: list[Path] = []
+    explicit_user = os.getenv("AEGIS_USER_ENV_FILE")
+    if explicit_user:
+        candidates.append(Path(explicit_user).expanduser())
+    candidates.extend(
+        [
+            home / ".config" / "aegis" / ".env",
+            home / ".aegis" / ".env",
+        ]
+    )
+    appdata = os.getenv("APPDATA")
+    if appdata:
+        candidates.append(Path(appdata) / "aegis" / ".env")
+
+    cwd_resolved = Path.cwd().resolve()
     for p in candidates:
-        if p.is_file():
+        if not p.is_file():
+            continue
+        try:
+            p.resolve().relative_to(cwd_resolved)
+            # Never load a .env inside the scanned working directory.
+            continue
+        except ValueError:
             return str(p)
     return ""
 

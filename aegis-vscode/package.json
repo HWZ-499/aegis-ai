@@ -271,18 +271,21 @@
         "aegisAI.ai.provider": {
           "type": "string",
           "default": "ollama",
+          "scope": "application",
           "enum": ["deepseek", "openai", "ollama", "custom"],
-          "description": "AI provider for fix suggestions. The extension passes this value to the Python server as AI_PROVIDER."
+          "description": "AI provider for fix suggestions (user-level setting only; workspace settings cannot override)."
         },
         "aegisAI.ai.model": {
           "type": "string",
           "default": "",
+          "scope": "application",
           "description": "Optional AI model override for fix suggestions. Leave empty to use the provider default."
         },
         "aegisAI.ai.baseUrl": {
           "type": "string",
           "default": "",
-          "description": "Optional OpenAI-compatible endpoint URL for the selected AI provider. API keys should stay in environment variables or .env."
+          "scope": "application",
+          "description": "Optional OpenAI-compatible endpoint URL for the selected AI provider (user-level setting; API keys must come from process environment or user-level config, never workspace .env)."
         },
         "aegisAI.experimental.crossFileAnalysis": {
           "type": "boolean",
