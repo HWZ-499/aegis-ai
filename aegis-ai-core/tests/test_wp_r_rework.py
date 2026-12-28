@@ -502,3 +502,57 @@ def test_wpr_fix_validator_rejects_newly_dangerous_same_line_alias_sink() -> Non
         end_character=col_end,
     )
     assert res.applicable is False, "Replacement turning untouched same-line cp.exec into RCE must be rejected"
+
+
+def test_wpr_fix_validator_handles_multiline_python_sink_with_incomplete_span() -> None:
+    """PR #18 Codex: incomplete single-line Python finding spans must resolve their enclosing AST span."""
+    source = "import os\nos.system(\n    input()\n)\n"
+    findings = analyze_source(source, "multiline_rce.py", language="python")
+    rce_findings = [f for f in findings if str(f.get("type") or "").upper() == "RCE_COMMAND_EXEC"]
+    assert rce_findings, f"Expected RCE finding on multiline os.system call, got: {findings}"
+    finding = rce_findings[0]
+    assert finding.get("line") == 2
+
+    # 1. Valid AST-node fix on continuation line 3 (`input()` -> `'echo safe'`) must be accepted.
+    valid = validate_applicable_fix(
+        source=source,
+        file_path="multiline_rce.py",
+        language="python",
+        finding=finding,
+        replacement_code="'echo safe'",
+        start_line=3,
+        start_character=4,
+        end_line=3,
+        end_character=len("    input()"),
+    )
+    assert valid.applicable is True, f"Valid continuation-line fix rejected: {valid.rejection_reason}"
+    assert valid.updated_source == "import os\nos.system(\n    'echo safe'\n)\n"
+
+    # 2. Ineffective continuation-line fix (`input()` -> `input().strip()`) must still be rejected.
+    still_vuln = validate_applicable_fix(
+        source=source,
+        file_path="multiline_rce.py",
+        language="python",
+        finding=finding,
+        replacement_code="input().strip()",
+        start_line=3,
+        start_character=4,
+        end_line=3,
+        end_character=len("    input()"),
+    )
+    assert still_vuln.applicable is False, "Ineffective continuation-line fix must be rejected"
+
+    # 3. Unrelated edit outside the resolved multi-line call span (line 5) must still be rejected.
+    source_with_tail = source + "x = 1\n"
+    unrelated = validate_applicable_fix(
+        source=source_with_tail,
+        file_path="multiline_rce.py",
+        language="python",
+        finding=finding,
+        replacement_code="2",
+        start_line=5,
+        start_character=4,
+        end_line=5,
+        end_character=5,
+    )
+    assert unrelated.applicable is False, "Edit outside multi-line sink span must be rejected"

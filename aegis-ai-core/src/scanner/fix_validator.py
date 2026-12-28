@@ -30,6 +30,60 @@ logger = logging.getLogger(__name__)
 
 _NEWLINE_RE = re.compile(r"\r\n|\n|\r")
 
+_PYTHON_BLOCK_NODES: tuple[type[ast.AST], ...] = tuple(
+    cls
+    for cls in (
+        ast.Module,
+        ast.Interactive,
+        ast.Expression,
+        ast.FunctionDef,
+        ast.AsyncFunctionDef,
+        ast.ClassDef,
+        ast.For,
+        ast.AsyncFor,
+        ast.While,
+        ast.If,
+        ast.With,
+        ast.AsyncWith,
+        ast.Try,
+        ast.ExceptHandler,
+        getattr(ast, "Match", None),
+        getattr(ast, "match_case", None),
+        getattr(ast, "TryStar", None),
+    )
+    if cls is not None
+)
+
+_TS_BLOCK_NODE_TYPES: frozenset[str] = frozenset(
+    {
+        "module",
+        "program",
+        "source_file",
+        "compilation_unit",
+        "block",
+        "statement_block",
+        "compound_statement",
+        "class_declaration",
+        "class_definition",
+        "function_declaration",
+        "function_definition",
+        "method_declaration",
+        "if_statement",
+        "for_statement",
+        "for_in_statement",
+        "while_statement",
+        "do_statement",
+        "try_statement",
+        "catch_clause",
+        "finally_clause",
+        "switch_statement",
+        "switch_expression",
+        "with_statement",
+        "namespace_definition",
+        "interface_declaration",
+    }
+)
+
 
 @dataclass(frozen=True)
 class FixValidationResult:
@@ -214,6 +268,58 @@ def _finding_line_span(finding: dict[str, Any]) -> tuple[int, int]:
     return start_line, end_line
 
 
+def _line_ast_end_map(source: str, language: str) -> dict[int, int]:
+    """Map each 1-based line to the max end line of non-block AST nodes starting on that line."""
+    lang = language.lower().strip()
+    line_ends: dict[int, int] = {}
+    if lang == "python":
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", SyntaxWarning)
+                tree = ast.parse(source)
+        except SyntaxError:
+            return line_ends
+        for node in ast.walk(tree):
+            if isinstance(node, _PYTHON_BLOCK_NODES):
+                continue
+            start_line = getattr(node, "lineno", None)
+            end_line = getattr(node, "end_lineno", None)
+            if isinstance(start_line, int) and isinstance(end_line, int) and end_line > line_ends.get(start_line, 0):
+                line_ends[start_line] = end_line
+        return line_ends
+
+    ts_tree = _tree_sitter_parse(source, lang)
+    if ts_tree is None or ts_tree.root_node is None:
+        return line_ends
+    stack = [ts_tree.root_node]
+    while stack:
+        node = stack.pop()
+        if node.is_named and node.type not in _TS_BLOCK_NODE_TYPES:
+            s_line = node.start_point[0] + 1
+            e_line = node.end_point[0] + 1
+            if e_line > line_ends.get(s_line, 0):
+                line_ends[s_line] = e_line
+        stack.extend(node.children)
+    return line_ends
+
+
+def _resolved_finding_line_span(
+    finding: dict[str, Any],
+    source_lines: list[str] | None,
+    line_end_map: dict[int, int] | None,
+) -> tuple[int, int]:
+    """Expand incomplete single-line findings to the multi-line AST span starting on that line."""
+    start_line, end_line = _finding_line_span(finding)
+    if start_line <= 0 or not line_end_map:
+        return start_line, end_line
+    sc, ec = _finding_char_span(finding, source_lines)
+    if end_line == start_line and (sc is None or ec is None):
+        expanded_end = line_end_map.get(start_line, end_line)
+        if expanded_end > end_line:
+            return start_line, expanded_end
+    return start_line, end_line
+
+
 def _finding_char_span(
     finding: dict[str, Any],
     source_lines: list[str] | None = None,
@@ -337,8 +443,9 @@ def validate_applicable_fix(
         )
 
     before_lines = split_source_lines(source, normalize_cr=(lang == "python"))
-    # Verify the proposed edit range actually overlaps the selected finding.
-    target_s_line, target_e_line = _finding_line_span(finding)
+    before_line_end_map = _line_ast_end_map(source, lang)
+    # Verify the proposed edit range actually overlaps the selected finding (resolving incomplete spans).
+    target_s_line, target_e_line = _resolved_finding_line_span(finding, before_lines, before_line_end_map)
     target_sc, target_ec = _finding_char_span(finding, before_lines)
     if target_s_line > 0 and not _ranges_overlap(
         target_s_line,
@@ -426,6 +533,7 @@ def validate_applicable_fix(
 
     # WP-R (3b): Location-aware matching accounting for edit line delta (never rely on file-wide counts).
     after_lines = split_source_lines(updated_source, normalize_cr=(lang == "python"))
+    after_line_end_map = _line_ast_end_map(updated_source, lang)
     old_newline_count = end_line - start_line
     new_newline_count = len(_NEWLINE_RE.findall(replacement_code))
     line_delta = new_newline_count - old_newline_count
@@ -440,7 +548,7 @@ def validate_applicable_fix(
     before_inside: list[dict[str, Any]] = []
     expected_outside: Counter[tuple[tuple[str, str], int]] = Counter()
     for item in before_findings:
-        s_line, e_line = _finding_line_span(item)
+        s_line, e_line = _resolved_finding_line_span(item, before_lines, before_line_end_map)
         sc, ec = _finding_char_span(item, before_lines)
         if _ranges_overlap(s_line, sc, e_line, ec, start_line, start_character, end_line, end_character):
             before_inside.append(item)
@@ -455,7 +563,7 @@ def validate_applicable_fix(
     after_inside: list[dict[str, Any]] = []
     actual_outside: Counter[tuple[tuple[str, str], int]] = Counter()
     for item in after_findings:
-        s_line, e_line = _finding_line_span(item)
+        s_line, e_line = _resolved_finding_line_span(item, after_lines, after_line_end_map)
         sc, ec = _finding_char_span(item, after_lines)
         if _ranges_overlap(s_line, sc, e_line, ec, start_line, start_character, post_edit_end_line, post_edit_end_char):
             after_inside.append(item)
