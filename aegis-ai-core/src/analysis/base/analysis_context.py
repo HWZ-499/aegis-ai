@@ -244,21 +244,14 @@ class AnalysisContext:
                     if isinstance(e_line, int) and isinstance(e_char, int) and 1 <= e_line <= len(source_lines):
                         finding["end_character"] = byte_col_to_utf16_col(source_lines[e_line - 1], e_char)
 
-            explicit_span: tuple[int, int, int, int | None] | None = None
             sl = finding.get("start_line")
             sc = finding.get("start_character")
             el = finding.get("end_line")
             ec = finding.get("end_character")
-            if isinstance(sl, int) and isinstance(sc, int) and isinstance(el, int):
-                explicit_span = (sl, sc, el, ec if isinstance(ec, int) else None)
-            if self._is_duplicate_finding(rule_id, line, vuln_type, column, explicit_span):
-                return
-
-            if (
-                self._position_aware_dedup
-                and (explicit_span is None or explicit_span[3] is None)
-                and self._current_finding_span is not None
-            ):
+            has_complete_span = (
+                isinstance(sl, int) and isinstance(sc, int) and isinstance(el, int) and isinstance(ec, int)
+            )
+            if self._position_aware_dedup and not has_complete_span and self._current_finding_span is not None:
                 fs_line, fs_byte_col, fe_line, fe_byte_col = self._current_finding_span
                 if line == 0 or fs_line == line:
                     source_text = self.extras.get("source")
@@ -284,6 +277,13 @@ class AnalysisContext:
                     finding["start_character"] = s_utf16
                     finding["end_line"] = fe_line
                     finding["end_character"] = e_utf16
+                    sl, sc, el, ec = fs_line, s_utf16, fe_line, e_utf16
+
+            explicit_span: tuple[int, int, int, int | None] | None = None
+            if isinstance(sl, int) and isinstance(sc, int) and isinstance(el, int):
+                explicit_span = (sl, sc, el, ec if isinstance(ec, int) else None)
+            if self._is_duplicate_finding(rule_id, line, vuln_type, column, explicit_span):
+                return
 
             finding.setdefault("file", str(self.file_path))
             finding.setdefault("file_path", str(self.file_path))

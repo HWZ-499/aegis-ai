@@ -653,3 +653,131 @@ def test_wpr_fix_validator_accepts_python_sink_on_continuation_line_of_larger_st
     )
     assert valid.applicable is True, f"Valid continuation-line sink fix rejected: {valid.rejection_reason}"
     assert valid.updated_source == "import os\nvalues = [\n    print(input())\n]\n"
+
+
+def test_wpr_fix_validator_preserves_two_python_sinks_in_same_statement() -> None:
+    """PR #18 Codex: two Python sinks in one statement must resolve sink spans before deduplication."""
+    source = "import os\nx = (os.system(input()), os.system(input()))\n"
+    finding = {
+        "type": "RCE_COMMAND_EXEC",
+        "rule_id": "RCE_COMMAND_EXEC_PY_AST",
+        "severity": "Critical",
+        "line": 2,
+        "start_line": 2,
+        "end_line": 2,
+        "file": "tuple_sinks.py",
+        "language": "python",
+    }
+    first_start = len("x = (")
+    first_end = len("x = (os.system(input())")
+
+    valid = validate_applicable_fix(
+        source=source,
+        file_path="tuple_sinks.py",
+        language="python",
+        finding=finding,
+        replacement_code="print(input())",
+        start_line=2,
+        start_character=first_start,
+        end_line=2,
+        end_character=first_end,
+    )
+    assert valid.applicable is True, f"Valid fix on first sink in tuple rejected: {valid.rejection_reason}"
+    assert valid.updated_source == "import os\nx = (print(input()), os.system(input()))\n"
+
+    still_vuln = validate_applicable_fix(
+        source=source,
+        file_path="tuple_sinks.py",
+        language="python",
+        finding=finding,
+        replacement_code="os.system(input().strip())",
+        start_line=2,
+        start_character=first_start,
+        end_line=2,
+        end_character=first_end,
+    )
+    assert still_vuln.applicable is False, "Ineffective fix on first sink in tuple must still be rejected"
+
+
+def test_wpr_lsp_generate_fix_distinguishes_synthetic_bounds_on_long_python_line(tmp_path: Path) -> None:
+    """PR #18 Codex: synthetic 0..999 diagnostic ranges on >=999-char lines must not block fixes past col 999."""
+    long_line = 'pad = "' + ("a" * 1000) + '"; os.system(input())'
+    source = f"import os\n{long_line}\n"
+    call_text = "os.system(input())"
+    col_start = long_line.index(call_text)
+    col_end = col_start + len(call_text)
+    assert col_start > 999
+
+    target = tmp_path / "long_line.py"
+    target.write_text(source, encoding="utf-8")
+    uri = target.as_uri()
+
+    raw_findings = analyze_source(source, str(target), language="python")
+    rce_findings = [f for f in raw_findings if str(f.get("type") or "").upper() == "RCE_COMMAND_EXEC"]
+    assert rce_findings
+    diag = lsp_server.finding_to_diagnostic(rce_findings[0], uri, source_code=source, file_path=str(target))
+    assert isinstance(diag.data, dict) and diag.data.get("syntheticRange") is True
+
+    server = lsp_server.create_server()
+    fake_doc = SimpleNamespace(source=source, version=1)
+    server.protocol._workspace = SimpleNamespace(get_text_document=lambda _u: fake_doc)
+    lsp_server._published_diagnostics_cache[uri] = [diag]
+    lsp_server._findings_cache[uri] = rce_findings
+
+    ai_result = SimpleNamespace(
+        fixed_code="print(input())",
+        confidence=0.95,
+        fix_suggestion="Use print instead of os.system.",
+        fix_start_line=2,
+        fix_start_character=col_start,
+        fix_end_line=2,
+        fix_end_character=col_end,
+        requires_review=True,
+        error_code=None,
+        error_message=None,
+    )
+
+    class _FakeAI:
+        enabled = True
+
+        def analyze_finding(
+            self, f: dict[str, Any], language: str | None = None, source_code: str | None = None
+        ) -> Any:
+            return ai_result
+
+    server._ai_analyzer = _FakeAI()  # type: ignore[attr-defined]
+    handler = server.protocol.fm.features["aegis/generateFix"]
+    try:
+        # 1. Explicit synthetic_range=True (Code Action path)
+        resp_explicit = handler(
+            {
+                "uri": uri,
+                "rule_id": "RCE_COMMAND_EXEC",
+                "start_line": 2,
+                "end_line": 2,
+                "synthetic_range": True,
+                "message": diag.message,
+            }
+        )
+        assert resp_explicit is not None
+        assert resp_explicit.get("applicable") is True, f"Explicit synthetic_range rejected: {resp_explicit}"
+        assert resp_explicit.get("start_character") == col_start
+
+        # 2. Direct diagnostic range 0..999 without synthetic_range flag (Command Palette path)
+        resp_diag = handler(
+            {
+                "uri": uri,
+                "rule_id": "RCE_COMMAND_EXEC",
+                "start_line": diag.range.start.line + 1,
+                "start_character": diag.range.start.character,
+                "end_line": diag.range.end.line + 1,
+                "end_character": diag.range.end.character,
+                "message": diag.message,
+            }
+        )
+        assert resp_diag is not None
+        assert resp_diag.get("applicable") is True, f"Synthetic diagnostic 0..999 rejected: {resp_diag}"
+        assert resp_diag.get("start_character") == col_start
+    finally:
+        lsp_server._published_diagnostics_cache.pop(uri, None)
+        lsp_server._findings_cache.pop(uri, None)

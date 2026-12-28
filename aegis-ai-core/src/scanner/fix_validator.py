@@ -324,6 +324,8 @@ def _finding_char_span(
     finding: dict[str, Any],
     source_lines: list[str] | None = None,
 ) -> tuple[int | None, int | None]:
+    if finding.get("synthetic_range") is True:
+        return None, None
     sc = finding.get("start_character")
     ec = finding.get("end_character")
     start_c = int(sc) if isinstance(sc, int) and not isinstance(sc, bool) and sc >= 0 else None
