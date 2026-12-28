@@ -469,3 +469,36 @@ def test_wpr_fix_validator_preserves_columns_beyond_998_on_long_line() -> None:
     assert res.updated_source is not None
     assert "String(req.query.a);" in res.updated_source
     assert call2 in res.updated_source
+
+
+def test_wpr_fix_validator_rejects_newly_dangerous_same_line_alias_sink() -> None:
+    """PR #18 Codex: replacing eval with require('child_process') making cp.exec newly dangerous MUST be rejected."""
+    source = "function h(req) { const cp = eval(req.query.a); cp.exec(req.query.b); }\n"
+    target_call = "eval(req.query.a)"
+    col_start = source.index(target_call)
+    col_end = col_start + len(target_call)
+
+    finding = {
+        "type": "RCE_COMMAND_EXEC",
+        "rule_id": "RCE_COMMAND_EXEC_JS_AST",
+        "severity": "Critical",
+        "line": 1,
+        "start_line": 1,
+        "start_character": col_start,
+        "end_line": 1,
+        "end_character": col_end,
+        "file": "alias.js",
+        "language": "javascript",
+    }
+    res = validate_applicable_fix(
+        source=source,
+        file_path="alias.js",
+        language="javascript",
+        finding=finding,
+        replacement_code="require('child_process')",
+        start_line=1,
+        start_character=col_start,
+        end_line=1,
+        end_character=col_end,
+    )
+    assert res.applicable is False, "Replacement turning untouched same-line cp.exec into RCE must be rejected"

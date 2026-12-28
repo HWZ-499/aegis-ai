@@ -103,7 +103,7 @@ class PythonAnalyzer:
         if _TREE_SITTER_AVAILABLE:
             self._ts_parser = get_thread_parser("python")
 
-    def analyze(self, code: str, file_path: Path) -> list[dict]:
+    def analyze(self, code: str, file_path: Path, *, position_aware_dedup: bool = False) -> list[dict]:
         """
         对单个 Python 文件执行分析。
 
@@ -118,6 +118,7 @@ class PythonAnalyzer:
         context = AnalysisContext(
             file_path=file_path,
             language="python",
+            _position_aware_dedup=position_aware_dedup,
         )
         # 将源码放入 extras，方便行级/混合规则使用
         context.extras["source"] = code
@@ -164,10 +165,19 @@ class PythonAnalyzer:
             rule.before_file(context)
 
         # 5. 统一遍历 AST 节点
-        for node in ast.walk(stdlib_tree):
-            for rule in self.rules:
-                # 规则内部自行判断关心哪些节点
-                rule.visit(node, context)
+        if position_aware_dedup:
+            try:
+                for node, stmt_span in _iter_ast_nodes_with_stmt_span(stdlib_tree):
+                    context._current_node_span = stmt_span
+                    for rule in self.rules:
+                        rule.visit(node, context)
+            finally:
+                context._current_node_span = None
+        else:
+            for node in ast.walk(stdlib_tree):
+                for rule in self.rules:
+                    # 规则内部自行判断关心哪些节点
+                    rule.visit(node, context)
 
         # 6. after_file 钩子（适合行级规则或需要全局视角的规则）
         for rule in self.rules:

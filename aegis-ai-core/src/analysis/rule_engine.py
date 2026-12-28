@@ -286,6 +286,8 @@ def _analyze_with(
     extra_rule_dirs: list[Path] | None = None,
     rules_allowed_root: Path | None = None,
     dsl_rule_definitions: RuleDefinitionMap | None = None,
+    *,
+    position_aware_dedup: bool = False,
 ) -> list[dict]:
     """统一入口：按语言选择分析器并执行分析，分析器失败时抛出 RuntimeError。"""
     from src.scanner.baseline import filter_suppressed_findings
@@ -304,9 +306,9 @@ def _analyze_with(
     analyzer = analyzer_cls(rules)
     try:
         if language in ("javascript", "typescript"):
-            raw = analyzer.analyze(code, path, language=language)
+            raw = analyzer.analyze(code, path, language=language, position_aware_dedup=position_aware_dedup)
         else:
-            raw = analyzer.analyze(code, path)
+            raw = analyzer.analyze(code, path, position_aware_dedup=position_aware_dedup)
         filtered = cast(list[dict[str, Any]], filter_suppressed_findings(raw, code))
         if language in ("javascript", "typescript"):
             filtered = _dedupe_nearby_findings(filtered, target_types=_JS_NEARLINE_DEDUPE_TYPES, window=6)
@@ -447,6 +449,8 @@ def analyze_source(
     extra_rule_dirs: list[Path] | None = None,
     rules_allowed_root: Path | None = None,
     dsl_rule_definitions: RuleDefinitionMap | None = None,
+    *,
+    position_aware_dedup: bool = False,
 ) -> list[dict]:
     """
     Analyze one source file through the canonical production dispatch path.
@@ -469,6 +473,7 @@ def analyze_source(
         extra_rule_dirs=extra_rule_dirs,
         rules_allowed_root=rules_allowed_root,
         dsl_rule_definitions=dsl_rule_definitions,
+        position_aware_dedup=position_aware_dedup,
     )
     if normalized == "php":
         return _dedupe_php_nearby_findings(results)

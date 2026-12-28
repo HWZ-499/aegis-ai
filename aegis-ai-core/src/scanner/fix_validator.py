@@ -391,6 +391,7 @@ def validate_applicable_fix(
                 include_dsl=include_dsl,
                 extra_rule_dirs=extra_rule_dirs,
                 rules_allowed_root=rules_allowed_root,
+                position_aware_dedup=True,
             ),
             disabled_rules,
         )
@@ -402,6 +403,7 @@ def validate_applicable_fix(
                 include_dsl=include_dsl,
                 extra_rule_dirs=extra_rule_dirs,
                 rules_allowed_root=rules_allowed_root,
+                position_aware_dedup=True,
             ),
             disabled_rules,
         )
@@ -468,19 +470,8 @@ def validate_applicable_fix(
         )
 
     # Invariant 4a: No new finding may appear outside the edited span at any line (after accounting for line_delta).
-    # Note: because rule/context deduplication suppresses additional hits of the same (type, rule_id) on the same
-    # physical line, fixing a finding inside an edited span on line L can unmask an untouched pre-existing sibling
-    # occurrence of that exact same (type, rule_id) strictly outside the edited span on line L.
-    same_line_unmask_budget: Counter[tuple[tuple[str, str], int]] = Counter()
-    if line_delta == 0:
-        for item in before_inside:
-            b_start, b_end = _finding_line_span(item)
-            if b_start == b_end and b_start in {start_line, end_line}:
-                same_line_unmask_budget[(_normalize_finding_key(item), b_start)] += 1
-
     for (key, line_no), count in actual_outside.items():
-        allowed_count = expected_outside.get((key, line_no), 0) + same_line_unmask_budget.get((key, line_no), 0)
-        if count > allowed_count:
+        if count > expected_outside.get((key, line_no), 0):
             return FixValidationResult(
                 applicable=False,
                 rejection_reason=f"Fix rejected: replacement introduced a new finding ({key[0] or key[1]}) at line {line_no}.",

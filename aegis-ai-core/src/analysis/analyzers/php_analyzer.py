@@ -54,7 +54,7 @@ class PhpAnalyzer:
         if _TREE_SITTER_AVAILABLE:
             self._parser = get_thread_parser("php")
 
-    def analyze(self, code: str, file_path: Path) -> list[dict]:
+    def analyze(self, code: str, file_path: Path, *, position_aware_dedup: bool = False) -> list[dict]:
         """
         对单个 PHP 文件执行分析。
 
@@ -69,6 +69,7 @@ class PhpAnalyzer:
         context = AnalysisContext(
             file_path=file_path,
             language="php",
+            _position_aware_dedup=position_aware_dedup,
         )
         context.extras["source"] = code
 

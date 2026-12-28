@@ -171,8 +171,15 @@ class AnalysisContext:
                 result.append(f)
         return result
 
-    def _resolve_dedup_position(self, line: int, column: int) -> tuple[int, int, int, int | None] | None:
+    def _resolve_dedup_position(
+        self,
+        line: int,
+        column: int,
+        explicit_span: tuple[int, int, int, int | None] | None = None,
+    ) -> tuple[int, int, int, int | None] | None:
         """Resolve local in-memory node/statement position for position-aware deduplication."""
+        if explicit_span is not None:
+            return explicit_span
         span = self._current_node_span
         if span is not None and span[0] <= line <= span[2]:
             return span
@@ -180,12 +187,19 @@ class AnalysisContext:
             return (line, column, line, None)
         return None
 
-    def _is_duplicate_finding(self, rule_id: str, line: int, vuln_type: str, column: int) -> bool:
+    def _is_duplicate_finding(
+        self,
+        rule_id: str,
+        line: int,
+        vuln_type: str,
+        column: int,
+        explicit_span: tuple[int, int, int, int | None] | None = None,
+    ) -> bool:
         """Check and record deduplication key according to active deduplication mode."""
         if not rule_id:
             return False
         if self._position_aware_dedup:
-            pos_key = (rule_id, line, vuln_type, self._resolve_dedup_position(line, column))
+            pos_key = (rule_id, line, vuln_type, self._resolve_dedup_position(line, column, explicit_span))
             if pos_key in self._seen_position_keys:
                 return True
             self._seen_position_keys.add(pos_key)
@@ -213,8 +227,6 @@ class AnalysisContext:
             vuln_type = str(finding.get("type", "") or "")
             raw_col = finding.get("column", 0)
             column = int(raw_col) if isinstance(raw_col, int) and not isinstance(raw_col, bool) else 0
-            if self._is_duplicate_finding(rule_id, line, vuln_type, column):
-                return
 
             finding = finding.copy()
             col_encoding = finding.pop("_column_encoding", None)
@@ -230,6 +242,17 @@ class AnalysisContext:
                     e_char = finding.get("end_character")
                     if isinstance(e_line, int) and isinstance(e_char, int) and 1 <= e_line <= len(source_lines):
                         finding["end_character"] = byte_col_to_utf16_col(source_lines[e_line - 1], e_char)
+
+            explicit_span: tuple[int, int, int, int | None] | None = None
+            sl = finding.get("start_line")
+            sc = finding.get("start_character")
+            el = finding.get("end_line")
+            ec = finding.get("end_character")
+            if isinstance(sl, int) and isinstance(sc, int) and isinstance(el, int):
+                explicit_span = (sl, sc, el, ec if isinstance(ec, int) else None)
+            if self._is_duplicate_finding(rule_id, line, vuln_type, column, explicit_span):
+                return
+
             finding.setdefault("file", str(self.file_path))
             finding.setdefault("file_path", str(self.file_path))
             finding.setdefault("language", self.language)
@@ -239,7 +262,14 @@ class AnalysisContext:
             line = getattr(finding, "line", 0) or 0
             vuln_type = getattr(finding, "type", "") or getattr(finding, "vuln_type", "") or ""
             column = getattr(finding, "column", 0) or 0
-            if self._is_duplicate_finding(rule_id, line, vuln_type, column):
+            explicit_span_model: tuple[int, int, int, int | None] | None = None
+            sl_m = getattr(finding, "start_line", None)
+            sc_m = getattr(finding, "start_character", None)
+            el_m = getattr(finding, "end_line", None)
+            ec_m = getattr(finding, "end_character", None)
+            if isinstance(sl_m, int) and isinstance(sc_m, int) and isinstance(el_m, int):
+                explicit_span_model = (sl_m, sc_m, el_m, ec_m if isinstance(ec_m, int) else None)
+            if self._is_duplicate_finding(rule_id, line, vuln_type, column, explicit_span_model):
                 return
             self._findings.append(finding)
         else:
