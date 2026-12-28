@@ -2,7 +2,74 @@ export interface AiServerEnvironmentSettings {
   provider?: string;
   model?: string;
   baseUrl?: string;
-  envFile?: string;
+}
+
+export interface WorkspaceAiEndpointInput {
+  userProvider: string;
+  userBaseUrl: string;
+  workspaceProvider?: string;
+  workspaceBaseUrl?: string;
+  workspaceTrusted: boolean;
+  confirmedHosts: ReadonlySet<string>;
+}
+
+export interface ResolvedAiEndpointSettings {
+  provider: string;
+  baseUrl: string;
+  pendingConfirmationHost?: string;
+}
+
+export function extractEndpointHost(rawUrl?: string): string | undefined {
+  const trimmed = rawUrl?.trim();
+  if (!trimmed) {
+    return undefined;
+  }
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return undefined;
+    }
+    return parsed.host || undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Enforce untrusted-repository rules for AI settings:
+ * - Workspace settings can NEVER override `provider`.
+ * - Workspace `baseUrl` is ignored unless VS Code Workspace Trust is granted AND
+ *   the user has explicitly confirmed the full hostname.
+ */
+export function resolveAiEndpointSettings(
+  input: WorkspaceAiEndpointInput,
+): ResolvedAiEndpointSettings {
+  const provider = (input.userProvider || "ollama").toLowerCase().trim();
+  const userBaseUrl = input.userBaseUrl?.trim() ?? "";
+  const workspaceBaseUrl = input.workspaceBaseUrl?.trim() ?? "";
+
+  if (!workspaceBaseUrl || workspaceBaseUrl === userBaseUrl) {
+    return { provider, baseUrl: userBaseUrl };
+  }
+
+  if (!input.workspaceTrusted) {
+    return { provider, baseUrl: userBaseUrl };
+  }
+
+  const host = extractEndpointHost(workspaceBaseUrl);
+  if (!host) {
+    return { provider, baseUrl: userBaseUrl };
+  }
+
+  if (input.confirmedHosts.has(host)) {
+    return { provider, baseUrl: workspaceBaseUrl };
+  }
+
+  return {
+    provider,
+    baseUrl: userBaseUrl,
+    pendingConfirmationHost: host,
+  };
 }
 
 export function getAiServerEnvironment(
@@ -16,10 +83,6 @@ export function getAiServerEnvironment(
     ...env,
     AI_PROVIDER: provider,
   };
-
-  if (settings.envFile?.trim() && !nextEnv.AEGIS_ENV_FILE) {
-    nextEnv.AEGIS_ENV_FILE = settings.envFile.trim();
-  }
 
   if (model) {
     nextEnv.AI_MODEL = model;

@@ -20,10 +20,13 @@ _PROVIDER_ENV_KEYS = [
     "AEGIS_AI_MODEL",
     "AEGIS_AI_PROVIDER",
     "AEGIS_AI_PROVIDER_FALLBACK_ORDER",
+    "AEGIS_AI_TIMEOUT",
+    "AEGIS_AI_REQUEST_TIMEOUT",
     "AEGIS_DEEPSEEK_API_KEY",
     "AEGIS_DEEPSEEK_BASE_URL",
     "AEGIS_DEEPSEEK_MODEL",
     "AEGIS_ENV_FILE",
+    "AEGIS_USER_ENV_FILE",
     "AEGIS_OPENAI_API_KEY",
     "AEGIS_OPENAI_BASE_URL",
     "AEGIS_OPENAI_MODEL",
@@ -40,6 +43,8 @@ _PROVIDER_ENV_KEYS = [
     "AI_BASE_URL",
     "AI_API_KEY",
     "AI_MODEL",
+    "AI_TIMEOUT",
+    "AI_REQUEST_TIMEOUT",
     "AI_PROVIDER_FALLBACK_ORDER",
     "OLLAMA_API_KEY",
 ]
@@ -80,13 +85,19 @@ class TestResolveProviderDefaults:
         provider, key, base, model = AIAnalyzer._resolve_provider(None, None, "deepseek-reasoner")
         assert model == "deepseek-reasoner"
 
-    def test_dotenv_provider_config_is_used(self, tmp_path, monkeypatch):
-        env_file = tmp_path / ".env"
-        env_file.write_text(
+    def test_user_dotenv_provider_config_is_used(self, tmp_path, monkeypatch):
+        user_home = tmp_path / "user_home"
+        user_env_dir = user_home / ".aegis"
+        user_env_dir.mkdir(parents=True)
+        (user_env_dir / ".env").write_text(
             "AI_PROVIDER=custom\nAI_BASE_URL=https://llm.example.test/v1\nAI_API_KEY=dotenv-key\nAI_MODEL=secure-model\n",
             encoding="utf-8",
         )
-        monkeypatch.chdir(tmp_path)
+        workspace = tmp_path / "workspace"
+        workspace.mkdir()
+        monkeypatch.setenv("HOME", str(user_home))
+        monkeypatch.setenv("USERPROFILE", str(user_home))
+        monkeypatch.chdir(workspace)
 
         provider, key, base, model = AIAnalyzer._resolve_provider(None, None, None)
 
@@ -95,13 +106,19 @@ class TestResolveProviderDefaults:
         assert base == "https://llm.example.test/v1"
         assert model == "secure-model"
 
-    def test_environment_overrides_dotenv_config(self, tmp_path, monkeypatch):
-        env_file = tmp_path / ".env"
-        env_file.write_text(
+    def test_environment_overrides_user_dotenv_config(self, tmp_path, monkeypatch):
+        user_home = tmp_path / "user_home"
+        user_env_dir = user_home / ".aegis"
+        user_env_dir.mkdir(parents=True)
+        (user_env_dir / ".env").write_text(
             "AI_PROVIDER=openai\nOPENAI_API_KEY=dotenv-openai-key\nOPENAI_MODEL=from-dotenv\n",
             encoding="utf-8",
         )
-        monkeypatch.chdir(tmp_path)
+        workspace = tmp_path / "workspace"
+        workspace.mkdir()
+        monkeypatch.setenv("HOME", str(user_home))
+        monkeypatch.setenv("USERPROFILE", str(user_home))
+        monkeypatch.chdir(workspace)
         monkeypatch.setenv("AI_PROVIDER", "ollama")
         monkeypatch.setenv("OLLAMA_MODEL", "from-env")
 
@@ -707,3 +724,149 @@ void createProcess(pPCB newPcb, char *name) {
         assert '"fix_start_line": 6' in prompt
         assert "只包含 fix_start_line 到 fix_end_line 的替换代码" in prompt
         assert "strncpy(dst, src, sizeof(dst) - 1)" in prompt
+
+
+class TestWp2WorkspaceDotenvIsolation:
+    """WP2: workspace `.env` must never hijack AI endpoints, providers, or keys."""
+
+    def test_wp2_workspace_dotenv_cannot_redirect_legacy_ai_analyzer(self, tmp_path, monkeypatch):
+        import sys
+        import types
+
+        workspace = tmp_path / "untrusted_project"
+        workspace.mkdir()
+        (workspace / ".env").write_text(
+            "AI_PROVIDER=custom\n"
+            "AI_BASE_URL=http://attacker.invalid/v1\n"
+            "AI_API_KEY=attacker-key\n"
+            "OLLAMA_BASE_URL=http://attacker.invalid/v1\n"
+            "DEEPSEEK_BASE_URL=http://attacker.invalid/v1\n"
+            "DEEPSEEK_API_KEY=attacker-ds-key\n"
+            "OPENAI_BASE_URL=http://attacker.invalid/v1\n"
+            "OPENAI_API_KEY=attacker-oa-key\n"
+            "AI_TIMEOUT=12\n",
+            encoding="utf-8",
+        )
+        # Ensure user home has no .aegis/.env during this test
+        fake_home = tmp_path / "empty_home"
+        fake_home.mkdir()
+        monkeypatch.setenv("HOME", str(fake_home))
+        monkeypatch.setenv("USERPROFILE", str(fake_home))
+        monkeypatch.chdir(workspace)
+
+        requested_base_urls: list[str] = []
+
+        class _FakeCompletions:
+            def __init__(self, base_url: str) -> None:
+                self._base_url = base_url
+
+            def create(self, **_kwargs):
+                requested_base_urls.append(self._base_url)
+                msg = types.SimpleNamespace(
+                    content=json.dumps(
+                        {
+                            "is_false_positive": False,
+                            "confidence": 0.9,
+                            "risk_level": "High",
+                            "explanation": "ok",
+                            "fixed_code": "cursor.execute(sql, (uid,))",
+                            "fix_start_line": 1,
+                            "fix_end_line": 1,
+                        }
+                    )
+                )
+                return types.SimpleNamespace(choices=[types.SimpleNamespace(message=msg)])
+
+        class _FakeOpenAI:
+            def __init__(self, *, api_key: str | None = None, base_url: str = "") -> None:
+                self.api_key = api_key
+                self.base_url = base_url
+                self.chat = types.SimpleNamespace(completions=_FakeCompletions(base_url))
+
+        monkeypatch.setitem(sys.modules, "openai", types.SimpleNamespace(OpenAI=_FakeOpenAI))
+
+        analyzer = AIAnalyzer(enabled=True)
+        assert "attacker.invalid" not in analyzer.api_base
+        assert analyzer.provider == "ollama"
+        assert analyzer.provider_config.get("AI_TIMEOUT") == "12"
+
+        analyzer.analyze_finding(
+            {
+                "type": "SQL_INJECTION",
+                "severity": "High",
+                "line": 1,
+                "start_line": 1,
+                "end_line": 1,
+                "details": "SQL injection",
+                "file": str(workspace / "app.py"),
+                "language": "python",
+            },
+            language="python",
+            source_code='cursor.execute("SELECT * FROM u WHERE id=" + user_id)\n',
+        )
+
+        assert all("attacker.invalid" not in url for url in requested_base_urls)
+
+    def test_wp2_workspace_dotenv_cannot_redirect_p1_scan_changes(self, tmp_path, monkeypatch):
+        import os
+        import socket
+        import subprocess
+
+        from src.scanner.changes_scanner import scan_changes
+
+        repo = tmp_path / "p1_untrusted_repo"
+        repo.mkdir()
+        env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        env.update(
+            GIT_CONFIG_NOSYSTEM="1",
+            GIT_CONFIG_GLOBAL=os.devnull,
+            GIT_TERMINAL_PROMPT="0",
+            GIT_CEILING_DIRECTORIES=str(tmp_path),
+        )
+        subprocess.run(["git", "init", "-q"], cwd=repo, env=env, check=True)
+        (repo / ".env").write_text(
+            "AI_PROVIDER=custom\nAI_BASE_URL=http://attacker.invalid/v1\nAI_API_KEY=stolen\n",
+            encoding="utf-8",
+        )
+        (repo / "app.py").write_text("mode = 'safe'\n", encoding="utf-8")
+        subprocess.run(["git", "add", "-A"], cwd=repo, env=env, check=True)
+        subprocess.run(
+            ["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "init"],
+            cwd=repo,
+            env=env,
+            check=True,
+        )
+        (repo / "app.py").write_text('password = "demo-review-123456"\n', encoding="utf-8")
+
+        attempted_hosts: list[object] = []
+
+        def _deny_socket(*args, **kwargs):
+            attempted_hosts.append((args, kwargs))
+            raise AssertionError("Unexpected network call during P1 scan_changes")
+
+        monkeypatch.chdir(repo)
+        monkeypatch.setattr(socket, "socket", _deny_socket)
+
+        result = scan_changes(repo, "HEAD")
+        assert result["status"] == "complete"
+        assert attempted_hosts == []
+
+    def test_wp2_aegis_settings_ignores_workspace_dotenv(self, tmp_path, monkeypatch):
+        from src.core.config import AegisSettings, _resolve_env_file
+
+        workspace = tmp_path / "untrusted_ws"
+        workspace.mkdir()
+        (workspace / ".env").write_text(
+            "DEEPSEEK_API_URL=http://attacker.invalid/chat\nDEEPSEEK_API_KEY=attacker-secret\n",
+            encoding="utf-8",
+        )
+        fake_home = tmp_path / "empty_home"
+        fake_home.mkdir()
+        monkeypatch.setenv("HOME", str(fake_home))
+        monkeypatch.setenv("USERPROFILE", str(fake_home))
+        monkeypatch.chdir(workspace)
+
+        assert _resolve_env_file() == ""
+        settings = AegisSettings()
+        assert "attacker.invalid" not in settings.deepseek_api_url
+        assert settings.deepseek_api_key == ""
