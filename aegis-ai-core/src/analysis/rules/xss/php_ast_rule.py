@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 from typing import Any
 
-from ...base import AnalysisContext, SecurityRule, tree_sitter_node_to_range
+from ...base import AnalysisContext, SecurityRule, char_col_to_utf16_col, tree_sitter_node_to_range
 from ...base.user_input_detector import (
     _PHP_SUPERGLOBALS,
     _subtree_contains_unsafe_php_user_input,
@@ -111,7 +111,7 @@ class PhpXSSAstRule(SecurityRule):
                 "start_line": line,
                 "start_character": 0,
                 "end_line": line,
-                "end_character": len(argument),
+                "end_character": char_col_to_utf16_col(argument, len(argument)),
             }
             context.add_finding(finding)
 

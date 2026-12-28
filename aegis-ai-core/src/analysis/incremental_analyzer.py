@@ -14,6 +14,8 @@ from copy import deepcopy
 from dataclasses import dataclass, field
 from typing import Any, cast
 
+from .base.encoding_utils import byte_col_to_utf16_col, slice_utf8_bytes
+
 logger = logging.getLogger(__name__)
 
 try:
@@ -76,6 +78,8 @@ class FileAnalysisCache:
     """Cache entry for a single file."""
 
     source_hash: str = ""
+    global_hash: str = ""
+    has_duplicate_names: bool = False
     functions: dict[str, FunctionInfo] = field(default_factory=dict)
     # Findings keyed by function name; "__global__" for top-level code
     findings_by_func: dict[str, list[dict]] = field(default_factory=dict)
@@ -138,8 +142,18 @@ class IncrementalAnalyzer:
         if parser is None:
             return [], True
 
-        new_functions = self._extract_functions(code, language, parser)
-        if new_functions is None:
+        extracted = self._extract_functions_with_meta(code, language, parser)
+        if extracted is None:
+            return [], True
+        new_functions, new_global_hash, new_has_dups = extracted
+
+        if cached.has_duplicate_names or new_has_dups:
+            return [], True
+
+        # Any modification outside function bodies (comments, top-level statements,
+        # imports, decorators, or global secrets) can affect global findings or
+        # cross-function context, so require a full rescan.
+        if cached.global_hash != new_global_hash:
             return [], True
 
         changed: list[str] = []
@@ -272,14 +286,16 @@ class IncrementalAnalyzer:
             language: Language key
             findings: All findings for this file (will be bucketed by function)
         """
-        source_hash = hashlib.md5(code.encode()).hexdigest()
+        source_hash = hashlib.md5(code.encode("utf-8")).hexdigest()
         parser = self._get_parser(language)
 
         functions: dict[str, FunctionInfo] = {}
+        global_hash = ""
+        has_duplicate_names = False
         if parser is not None:
-            extracted = self._extract_functions(code, language, parser)
+            extracted = self._extract_functions_with_meta(code, language, parser)
             if extracted is not None:
-                functions = extracted
+                functions, global_hash, has_duplicate_names = extracted
 
         # Bucket findings by function
         findings_by_func: dict[str, list[dict]] = {"__global__": []}
@@ -296,6 +312,8 @@ class IncrementalAnalyzer:
 
         self._cache[file_path] = FileAnalysisCache(
             source_hash=source_hash,
+            global_hash=global_hash,
+            has_duplicate_names=has_duplicate_names,
             functions=functions,
             findings_by_func=findings_by_func,
         )
@@ -370,8 +388,21 @@ class IncrementalAnalyzer:
 
     def _extract_functions(self, code: str, language: str, parser: Any) -> dict[str, FunctionInfo] | None:
         """Extract function info from source code using tree-sitter."""
+        extracted = self._extract_functions_with_meta(code, language, parser)
+        if extracted is None:
+            return None
+        return extracted[0]
+
+    def _extract_functions_with_meta(
+        self,
+        code: str,
+        language: str,
+        parser: Any,
+    ) -> tuple[dict[str, FunctionInfo], str, bool] | None:
+        """Extract functions plus non-function global hash and duplicate-name flag."""
+        code_bytes = code.encode("utf-8")
         try:
-            tree = parser.parse(code.encode())
+            tree = parser.parse(code_bytes)
         except (RuntimeError, ValueError) as error:
             logger.debug(
                 "incremental_analysis_degraded language=%s stage=parse error=%s: %s",
@@ -385,25 +416,53 @@ class IncrementalAnalyzer:
         if not func_types:
             return None
 
+        lines = code.splitlines()
         functions: dict[str, FunctionInfo] = {}
-        self._walk_functions(tree.root_node, func_types, code, functions)
-        return functions
+        duplicate_state = [False]
+        self._walk_functions(tree.root_node, func_types, code_bytes, lines, functions, duplicate_state)
+
+        # Compute hash of all bytes outside extracted function spans so edits to
+        # global code, imports, or outside comments never silently slip past cache.
+        spans = sorted((info.node_start_byte, info.node_end_byte) for info in functions.values())
+        merged_spans: list[tuple[int, int]] = []
+        for s_byte, e_byte in spans:
+            if merged_spans and s_byte <= merged_spans[-1][1]:
+                merged_spans[-1] = (merged_spans[-1][0], max(merged_spans[-1][1], e_byte))
+            else:
+                merged_spans.append((s_byte, e_byte))
+        hasher = hashlib.md5()
+        cursor = 0
+        for s_byte, e_byte in merged_spans:
+            if s_byte > cursor:
+                hasher.update(code_bytes[cursor:s_byte])
+            hasher.update(b"\x00")
+            cursor = max(cursor, e_byte)
+        if cursor < len(code_bytes):
+            hasher.update(code_bytes[cursor:])
+
+        return functions, hasher.hexdigest(), duplicate_state[0]
 
     def _walk_functions(
         self,
         node: Any,
         func_types: set[str],
-        code: str,
+        code_bytes: bytes,
+        lines: list[str],
         result: dict[str, FunctionInfo],
+        duplicate_state: list[bool],
     ) -> None:
-        """Recursively walk AST to find function nodes."""
+        """Recursively walk AST to find function nodes using UTF-8 byte slicing."""
         if node.type in func_types:
             name = self._get_function_name(node)
             if name:
+                if name in result:
+                    duplicate_state[0] = True
                 start_line = node.start_point[0] + 1
                 end_line = node.end_point[0] + 1
-                content = code[node.start_byte : node.end_byte]
-                content_hash = hashlib.md5(content.encode()).hexdigest()
+                content = slice_utf8_bytes(code_bytes, node.start_byte, node.end_byte)
+                content_hash = hashlib.md5(content.encode("utf-8")).hexdigest()
+                line_text = lines[start_line - 1] if 1 <= start_line <= len(lines) else ""
+                start_col_utf16 = byte_col_to_utf16_col(line_text, node.start_point[1])
                 result[name] = FunctionInfo(
                     name=name,
                     start_line=start_line,
@@ -411,12 +470,12 @@ class IncrementalAnalyzer:
                     content_hash=content_hash,
                     node_start_byte=node.start_byte,
                     node_end_byte=node.end_byte,
-                    start_column=node.start_point[1],
+                    start_column=start_col_utf16,
                     node_type=node.type,
                 )
 
         for child in node.children:
-            self._walk_functions(child, func_types, code, result)
+            self._walk_functions(child, func_types, code_bytes, lines, result, duplicate_state)
 
     @staticmethod
     def _get_function_name(node: Any) -> str:
