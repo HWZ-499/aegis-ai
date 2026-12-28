@@ -106,12 +106,15 @@ def _run_git(
     repo_path: Path,
     args: Sequence[str],
     *,
+    input_bytes: bytes | None = None,
     timeout: float = 30.0,
 ) -> subprocess.CompletedProcess[bytes]:
-    """Execute a read-only Git command without mutating index or user config."""
+    """Execute a read-only Git command without mutating index, invoking fsmonitor, or reading worktree contents."""
     cmd = [
         "git",
         "--no-optional-locks",
+        "-c",
+        "core.fsmonitor=false",
         "-c",
         "core.quotepath=false",
         "-C",
@@ -121,6 +124,7 @@ def _run_git(
     try:
         return subprocess.run(
             cmd,
+            input=input_bytes,
             env=_build_git_env(),
             capture_output=True,
             check=False,
@@ -281,8 +285,25 @@ def _normalize_git_rel_path(raw_path: bytes) -> str:
     return cleaned
 
 
-def _parse_raw_diff_z(payload: bytes) -> dict[str, GitChangeEntry]:
-    """Parse `git diff --no-renames --raw -z --no-abbrev <base>` output."""
+@dataclass(frozen=True)
+class _BaseTreeEntry:
+    """One leaf entry from `git ls-tree -r -z <base_commit>`."""
+
+    mode: str
+    obj_type: str
+    oid: str
+
+
+@dataclass(frozen=True)
+class _WorktreeInspection:
+    """Result of safely inspecting a worktree path with `os.lstat` (no symlink traversal)."""
+
+    kind: Literal["missing", "regular", "symlink", "directory", "other", "ancestor_unsupported", "stat_error"]
+    mode: str | None = None
+
+
+def _parse_ls_tree_z(payload: bytes) -> dict[str, _BaseTreeEntry]:
+    """Parse `git ls-tree -r -z <base_commit>` output into path -> (mode, type, oid)."""
     if not payload:
         return {}
 
@@ -290,124 +311,161 @@ def _parse_raw_diff_z(payload: bytes) -> dict[str, GitChangeEntry]:
     if tokens and tokens[-1] == b"":
         tokens.pop()
 
-    entries: dict[str, GitChangeEntry] = {}
-    idx = 0
-    while idx < len(tokens):
-        header_bytes = tokens[idx]
-        idx += 1
-        if not header_bytes:
+    entries: dict[str, _BaseTreeEntry] = {}
+    for record in tokens:
+        if not record:
             continue
-        if not header_bytes.startswith(b":") or idx >= len(tokens):
+        meta_bytes, sep, path_bytes = record.partition(b"\t")
+        if not sep:
             raise GitCollectionError("git_error")
-
-        path_bytes = tokens[idx]
-        idx += 1
-
-        header = header_bytes[1:].decode("ascii", errors="strict")
-        parts = header.split(" ")
-        if len(parts) != 5:
+        try:
+            meta_parts = meta_bytes.decode("ascii", errors="strict").split(" ")
+        except UnicodeDecodeError as exc:
+            raise GitCollectionError("git_error") from exc
+        if len(meta_parts) != 3:
             raise GitCollectionError("git_error")
-
-        old_mode, new_mode, old_oid, _new_oid, raw_status = parts
-        status_char = raw_status[:1]
-        if status_char in {"R", "C"}:
-            # Should not happen with --no-renames, but guard protocol parsing.
+        mode, obj_type, oid = meta_parts
+        if not mode or not oid or _ZERO_OID_RE.fullmatch(oid):
             raise GitCollectionError("git_error")
-
         rel_path = _normalize_git_rel_path(path_bytes)
-        base_mode = None if old_mode == "000000" else old_mode
-        base_oid = None if _ZERO_OID_RE.fullmatch(old_oid) else old_oid
-        worktree_mode = None if new_mode == "000000" else new_mode
-
-        if status_char == "A":
-            change: ChangeKind = "added"
-        elif status_char == "D":
-            change = "deleted"
-        elif status_char in {"M", "T", "U"}:
-            change = "modified"
-        else:
-            raise GitCollectionError("git_error")
-
-        entries[rel_path] = GitChangeEntry(
-            path=rel_path,
-            change=change,
-            base_mode=base_mode,
-            base_oid=base_oid,
-            worktree_mode=worktree_mode,
-        )
-
+        entries[rel_path] = _BaseTreeEntry(mode=mode, obj_type=obj_type, oid=oid)
     return entries
 
 
-def _parse_untracked_z(payload: bytes) -> list[tuple[str, bool]]:
-    """Parse `git ls-files --others --exclude-standard -z` output.
-
-    Returns a list of `(rel_path, is_directory_marker)` tuples.
-    """
+def _parse_ls_files_stage_z(payload: bytes) -> dict[str, tuple[str, str]]:
+    """Parse `git ls-files --stage -z` output into path -> (mode, oid) without touching worktree content."""
     if not payload:
-        return []
+        return {}
 
     tokens = payload.split(b"\x00")
     if tokens and tokens[-1] == b"":
         tokens.pop()
 
-    out: list[tuple[str, bool]] = []
+    entries: dict[str, tuple[str, str]] = {}
+    stages: dict[str, str] = {}
+    for record in tokens:
+        if not record:
+            continue
+        meta_bytes, sep, path_bytes = record.partition(b"\t")
+        if not sep:
+            raise GitCollectionError("git_error")
+        try:
+            meta_parts = meta_bytes.decode("ascii", errors="strict").split(" ")
+        except UnicodeDecodeError as exc:
+            raise GitCollectionError("git_error") from exc
+        if len(meta_parts) != 3:
+            raise GitCollectionError("git_error")
+        mode, oid, stage = meta_parts
+        rel_path = _normalize_git_rel_path(path_bytes)
+        # Prefer stage 0 (normal entry) over conflict stages when multiple entries share a path.
+        if rel_path not in entries or (stages.get(rel_path) != "0" and stage == "0"):
+            entries[rel_path] = (mode, oid)
+            stages[rel_path] = stage
+    return entries
+
+
+def _read_base_blobs_batch(repo_root: Path, oids: Sequence[str]) -> dict[str, bytes]:
+    """Read raw base blobs in batch via `git cat-file --batch` (no filters, no textconv)."""
+    unique_oids = list(dict.fromkeys(oids))
+    if not unique_oids:
+        return {}
+
+    stdin_payload = "".join(f"{oid}\n" for oid in unique_oids).encode("ascii")
+    proc = _run_git(repo_root, ["cat-file", "--batch"], input_bytes=stdin_payload)
+    if proc.returncode != 0:
+        raise GitCollectionError("git_error")
+
+    data = proc.stdout
+    pos = 0
+    blobs: dict[str, bytes] = {}
+    for req_oid in unique_oids:
+        nl = data.find(b"\n", pos)
+        if nl == -1:
+            raise GitCollectionError("git_error")
+        header_bytes = data[pos:nl]
+        pos = nl + 1
+        try:
+            header_parts = header_bytes.decode("ascii", errors="strict").split(" ")
+        except UnicodeDecodeError as exc:
+            raise GitCollectionError("git_error") from exc
+        if len(header_parts) != 3:
+            raise GitCollectionError("git_error")
+        _resp_oid, _obj_type, raw_size = header_parts
+        try:
+            size = int(raw_size)
+        except ValueError as exc:
+            raise GitCollectionError("git_error") from exc
+        if size < 0 or pos + size >= len(data):
+            raise GitCollectionError("git_error")
+        content = data[pos : pos + size]
+        pos += size
+        if data[pos : pos + 1] != b"\n":
+            raise GitCollectionError("git_error")
+        pos += 1
+        blobs[req_oid] = content
+
+    return blobs
+
+
+def _parse_untracked_z(payload: bytes) -> dict[str, bool]:
+    """Parse `git ls-files -z -o --exclude-standard` output into path -> is_directory_marker."""
+    if not payload:
+        return {}
+
+    tokens = payload.split(b"\x00")
+    if tokens and tokens[-1] == b"":
+        tokens.pop()
+
+    out: dict[str, bool] = {}
     for raw in tokens:
         if not raw:
             continue
         is_dir_marker = raw.endswith(b"/")
         rel_path = _normalize_git_rel_path(raw)
-        out.append((rel_path, is_dir_marker))
+        out[rel_path] = is_dir_marker
     return out
 
 
-def _worktree_path_exists_lstat(repo_root: Path, rel_path: str) -> bool:
-    """Return True if *rel_path* exists in the worktree (without following a final symlink)."""
+def _inspect_worktree_path(repo_root: Path, rel_path: str) -> _WorktreeInspection:
+    """Inspect *rel_path* inside *repo_root* using `os.lstat` without following any symlink or junction."""
+    if not _SAFE_REL_PATH_RE.fullmatch(rel_path):
+        return _WorktreeInspection(kind="ancestor_unsupported")
+
     parts = rel_path.split("/")
+    if any(part in {"", ".", ".."} for part in parts):
+        return _WorktreeInspection(kind="ancestor_unsupported")
+
     current = repo_root
+    is_junction = getattr(os.path, "isjunction", None)
     for part in parts[:-1]:
         current = current / part
         try:
             st = os.lstat(current)
+        except FileNotFoundError:
+            return _WorktreeInspection(kind="missing")
+        except NotADirectoryError:
+            return _WorktreeInspection(kind="ancestor_unsupported")
         except OSError:
-            return False
-        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
-            return False
+            return _WorktreeInspection(kind="stat_error")
+        if stat.S_ISLNK(st.st_mode) or (callable(is_junction) and is_junction(current)) or not stat.S_ISDIR(st.st_mode):
+            return _WorktreeInspection(kind="ancestor_unsupported")
+
+    target = current / parts[-1]
     try:
-        os.lstat(current / parts[-1])
-        return True
+        target_stat = os.lstat(target)
+    except FileNotFoundError:
+        return _WorktreeInspection(kind="missing")
     except OSError:
-        return False
+        return _WorktreeInspection(kind="stat_error")
 
-
-def _worktree_regular_file_matches_base(
-    repo_root: Path,
-    rel_path: str,
-    base_mode: str | None,
-    base_oid: str,
-) -> bool:
-    """Return True if *rel_path* on disk is a regular file matching *base_oid* (and POSIX mode)."""
-    if base_mode not in REGULAR_FILE_MODES:
-        return False
-    try:
-        disk_bytes = read_worktree_regular_file(repo_root, rel_path)
-    except (UnsupportedFileError, FileReadError):
-        return False
-
-    if os.name != "nt":
-        try:
-            st = os.lstat(repo_root / Path(*rel_path.split("/")))
-        except OSError:
-            return False
-        disk_mode = "100755" if bool(st.st_mode & 0o111) else "100644"
-        if disk_mode != base_mode:
-            return False
-
-    try:
-        base_bytes = read_base_blob(repo_root, base_oid)
-    except FileReadError:
-        return False
-    return disk_bytes == base_bytes
+    if stat.S_ISLNK(target_stat.st_mode) or (callable(is_junction) and is_junction(target)):
+        return _WorktreeInspection(kind="symlink", mode="120000")
+    if stat.S_ISDIR(target_stat.st_mode):
+        return _WorktreeInspection(kind="directory", mode="040000")
+    if stat.S_ISREG(target_stat.st_mode):
+        disk_mode = "100755" if (os.name != "nt" and bool(target_stat.st_mode & 0o111)) else "100644"
+        return _WorktreeInspection(kind="regular", mode=disk_mode)
+    return _WorktreeInspection(kind="other", mode=None)
 
 
 def verify_deleted_path_ancestors(repo_root: Path, rel_path: str) -> None:
@@ -441,70 +499,215 @@ def verify_deleted_path_ancestors(repo_root: Path, rel_path: str) -> None:
 
 
 def collect_git_changes(repo: str | Path, base: str = "HEAD") -> GitDiffSnapshot:
-    """Collect deduplicated changes between *base* commit and current working tree on disk."""
+    """Collect deduplicated changes between *base* commit and current working tree on disk.
+
+    Never lets Git read working-tree file contents (avoiding `.gitattributes` clean filters).
+    Base-side blobs are read via `git ls-tree -r -z` + `git cat-file --batch`; worktree paths
+    come from `git ls-files` and independent `os.lstat` checks for every baseline path, with
+    file contents read directly in Python without following symlinks.
+    """
     repo_root = validate_repo_root(repo)
     base_commit = resolve_base_commit(repo_root, base)
 
-    diff_proc = _run_git(
-        repo_root,
-        ["diff", "--no-renames", "--raw", "-z", "--no-abbrev", base_commit],
-    )
-    if diff_proc.returncode != 0:
+    ls_tree_proc = _run_git(repo_root, ["ls-tree", "-r", "-z", base_commit])
+    if ls_tree_proc.returncode != 0:
         raise GitCollectionError("git_error")
 
-    untracked_proc = _run_git(
-        repo_root,
-        ["ls-files", "--others", "--exclude-standard", "-z"],
-    )
+    tracked_proc = _run_git(repo_root, ["ls-files", "--stage", "-z"])
+    if tracked_proc.returncode != 0:
+        raise GitCollectionError("git_error")
+
+    untracked_proc = _run_git(repo_root, ["ls-files", "-z", "-o", "--exclude-standard"])
     if untracked_proc.returncode != 0:
         raise GitCollectionError("git_error")
 
-    entries = _parse_raw_diff_z(diff_proc.stdout)
-    untracked = _parse_untracked_z(untracked_proc.stdout)
+    base_entries = _parse_ls_tree_z(ls_tree_proc.stdout)
+    tracked_entries = _parse_ls_files_stage_z(tracked_proc.stdout)
+    untracked_entries = _parse_untracked_z(untracked_proc.stdout)
 
-    # Drop staged-added regular files that were subsequently deleted from disk (absent on both sides).
-    for rel_path, entry in list(entries.items()):
-        if (
-            entry.change == "added"
-            and entry.base_oid is None
-            and entry.worktree_mode in REGULAR_FILE_MODES
-            and not _worktree_path_exists_lstat(repo_root, rel_path)
-        ):
-            del entries[rel_path]
+    all_paths = sorted(set(base_entries) | set(tracked_entries) | set(untracked_entries))
+    inspections: dict[str, _WorktreeInspection] = {
+        rel_path: _inspect_worktree_path(repo_root, rel_path) for rel_path in all_paths
+    }
 
-    # Merge untracked non-ignored files.
-    for rel_path, is_dir_marker in untracked:
-        worktree_mode = "160000" if is_dir_marker else None
-        existing = entries.get(rel_path)
-        if existing is None:
-            entries[rel_path] = GitChangeEntry(
-                path=rel_path,
-                change="added",
-                base_mode=None,
-                base_oid=None,
-                worktree_mode=worktree_mode,
-            )
-        elif existing.change == "deleted" and existing.base_oid is not None:
-            # Existed in base_commit, removed from index, and present on disk.
-            # If the disk file is a regular file with identical content/mode, there is no net diff.
-            if not is_dir_marker and _worktree_regular_file_matches_base(
-                repo_root,
-                rel_path,
-                existing.base_mode,
-                existing.base_oid,
-            ):
-                del entries[rel_path]
+    # Fetch raw base blobs in one batch only for baseline paths that still exist on disk and need content comparison.
+    needed_oids: list[str] = []
+    for rel_path, tree_entry in base_entries.items():
+        wt = inspections[rel_path]
+        if tree_entry.obj_type != "blob":
+            continue
+        if tree_entry.mode in REGULAR_FILE_MODES and wt.kind == "regular":
+            needed_oids.append(tree_entry.oid)
+        elif tree_entry.mode == "120000" and wt.kind in {"symlink", "regular"}:
+            needed_oids.append(tree_entry.oid)
+
+    base_blobs = _read_base_blobs_batch(repo_root, needed_oids)
+
+    entries: list[GitChangeEntry] = []
+    for rel_path in all_paths:
+        base_entry: _BaseTreeEntry | None = base_entries.get(rel_path)
+        tracked_entry = tracked_entries.get(rel_path)
+        is_untracked_dir_marker = untracked_entries.get(rel_path, False)
+        wt = inspections[rel_path]
+
+        if base_entry is None:
+            tracked_mode = tracked_entry[0] if tracked_entry is not None else None
+            if wt.kind == "missing":
+                if tracked_mode == "160000":
+                    entries.append(
+                        GitChangeEntry(
+                            path=rel_path,
+                            change="added",
+                            base_mode=None,
+                            base_oid=None,
+                            worktree_mode="160000",
+                        )
+                    )
+                # Absent in both base_commit and worktree (e.g., staged-added then unlinked).
+                continue
+
+            if wt.kind == "directory":
+                worktree_mode = "160000" if (tracked_mode == "160000" or is_untracked_dir_marker) else "040000"
+            elif wt.kind == "ancestor_unsupported":
+                worktree_mode = None
             else:
-                entries[rel_path] = GitChangeEntry(
+                worktree_mode = wt.mode
+
+            entries.append(
+                GitChangeEntry(
                     path=rel_path,
-                    change="modified",
-                    base_mode=existing.base_mode,
-                    base_oid=existing.base_oid,
+                    change="added",
+                    base_mode=None,
+                    base_oid=None,
                     worktree_mode=worktree_mode,
                 )
+            )
+            continue
 
-    ordered = tuple(entries[key] for key in sorted(entries))
-    return GitDiffSnapshot(repo_root=repo_root, base_commit=base_commit, entries=ordered)
+        # Path existed in base_commit: reconcile against actual disk state independently of ignore rules.
+        if wt.kind in {"missing", "ancestor_unsupported"}:
+            entries.append(
+                GitChangeEntry(
+                    path=rel_path,
+                    change="deleted",
+                    base_mode=base_entry.mode,
+                    base_oid=base_entry.oid,
+                    worktree_mode=None,
+                )
+            )
+            continue
+
+        if wt.kind == "regular":
+            if base_entry.mode in REGULAR_FILE_MODES:
+                try:
+                    disk_bytes = read_worktree_regular_file(repo_root, rel_path)
+                except (UnsupportedFileError, FileReadError):
+                    entries.append(
+                        GitChangeEntry(
+                            path=rel_path,
+                            change="modified",
+                            base_mode=base_entry.mode,
+                            base_oid=base_entry.oid,
+                            worktree_mode=wt.mode,
+                        )
+                    )
+                    continue
+
+                mode_matches = os.name == "nt" or wt.mode == base_entry.mode
+                if mode_matches and disk_bytes == base_blobs[base_entry.oid]:
+                    continue
+
+                entries.append(
+                    GitChangeEntry(
+                        path=rel_path,
+                        change="modified",
+                        base_mode=base_entry.mode,
+                        base_oid=base_entry.oid,
+                        worktree_mode=wt.mode,
+                    )
+                )
+                continue
+
+            if base_entry.mode == "120000" and os.name == "nt":
+                # With core.symlinks=false on Windows, Git checks out symlink blobs as regular text files.
+                symlink_disk_bytes: bytes | None = None
+                try:
+                    symlink_disk_bytes = read_worktree_regular_file(repo_root, rel_path)
+                except (UnsupportedFileError, FileReadError):
+                    symlink_disk_bytes = None
+                if symlink_disk_bytes is not None and symlink_disk_bytes == base_blobs[base_entry.oid]:
+                    continue
+
+            entries.append(
+                GitChangeEntry(
+                    path=rel_path,
+                    change="modified",
+                    base_mode=base_entry.mode,
+                    base_oid=base_entry.oid,
+                    worktree_mode=wt.mode,
+                )
+            )
+            continue
+
+        if wt.kind == "symlink":
+            if base_entry.mode == "120000":
+                try:
+                    link_target = os.fsencode(os.readlink(repo_root / Path(*rel_path.split("/"))))
+                except OSError:
+                    link_target = None
+                if link_target is not None and link_target == base_blobs[base_entry.oid]:
+                    continue
+            entries.append(
+                GitChangeEntry(
+                    path=rel_path,
+                    change="modified",
+                    base_mode=base_entry.mode,
+                    base_oid=base_entry.oid,
+                    worktree_mode="120000",
+                )
+            )
+            continue
+
+        if wt.kind == "directory":
+            if base_entry.mode == "160000":
+                if tracked_entry == ("160000", base_entry.oid):
+                    continue
+                entries.append(
+                    GitChangeEntry(
+                        path=rel_path,
+                        change="modified",
+                        base_mode=base_entry.mode,
+                        base_oid=base_entry.oid,
+                        worktree_mode="160000",
+                    )
+                )
+                continue
+
+            tracked_mode = tracked_entry[0] if tracked_entry is not None else None
+            worktree_mode = "160000" if (tracked_mode == "160000" or is_untracked_dir_marker) else "040000"
+            entries.append(
+                GitChangeEntry(
+                    path=rel_path,
+                    change="modified",
+                    base_mode=base_entry.mode,
+                    base_oid=base_entry.oid,
+                    worktree_mode=worktree_mode,
+                )
+            )
+            continue
+
+        # `other` (FIFO/device/socket) or `stat_error`
+        entries.append(
+            GitChangeEntry(
+                path=rel_path,
+                change="modified",
+                base_mode=base_entry.mode,
+                base_oid=base_entry.oid,
+                worktree_mode=None,
+            )
+        )
+
+    return GitDiffSnapshot(repo_root=repo_root, base_commit=base_commit, entries=tuple(entries))
 
 
 def read_base_blob(repo_root: Path, oid: str) -> bytes:

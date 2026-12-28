@@ -285,15 +285,15 @@ def test_git_process_failure_returns_failed_not_empty_no_changes(
     assert missing_git["base_commit"] is None
     assert exit_code_for_result(missing_git) == 2
 
-    # Non-zero exit from `git diff` must also fail explicitly rather than returning no_changes.
+    # Non-zero exit from `git ls-tree` during collection must also fail explicitly rather than returning no_changes.
     real_run = subprocess.run
 
-    def fail_on_diff(cmd: list[str], *args: Any, **kwargs: Any) -> Any:
-        if "diff" in cmd:
-            return subprocess.CompletedProcess(cmd, 128, stdout=b"", stderr=b"fatal: simulated diff failure")
+    def fail_on_ls_tree(cmd: list[str], *args: Any, **kwargs: Any) -> Any:
+        if "ls-tree" in cmd:
+            return subprocess.CompletedProcess(cmd, 128, stdout=b"", stderr=b"fatal: simulated ls-tree failure")
         return real_run(cmd, *args, **kwargs)
 
-    monkeypatch.setattr("src.scanner.git_changes.subprocess.run", fail_on_diff)
+    monkeypatch.setattr("src.scanner.git_changes.subprocess.run", fail_on_ls_tree)
     diff_fail = scan_changes(repo, "HEAD")
     assert diff_fail["status"] == "failed"
     assert diff_fail["error"] == "git_error"
@@ -900,3 +900,17 @@ def test_m4_same_position_duplicate_emit_still_suppressed_and_legacy_dedup_prese
     joined = FIXTURE_CRED_A.rstrip() + '; api_key = "demo-review-202938"\n'
     legacy_findings = analyze_python(joined, Path("app/settings.py"), include_dsl=False)
     assert len(legacy_findings) == 1
+
+
+def test_wp5b_git_rm_cached_and_gitignored_has_no_false_disappeared_findings(tmp_path: Path) -> None:
+    repo = tmp_path / "wp5b_scan_repo"
+    _init_repo(repo, {"app.py": FIXTURE_CRED_A})
+
+    _git(repo, "rm", "--cached", "-q", "app.py")
+    (repo / ".gitignore").write_bytes(b"app.py\n")
+
+    result = scan_changes(repo, "HEAD")
+
+    assert result["summary"]["no_longer_detected"] == 0
+    assert [f for f in result["findings"] if f["state"] == "no_longer_detected"] == []
+    assert result["files"] == [{"path": ".gitignore", "change": "added", "issue": "out_of_scope"}]

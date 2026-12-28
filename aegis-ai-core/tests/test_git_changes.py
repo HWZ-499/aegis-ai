@@ -231,3 +231,75 @@ def test_m1_g7_preserves_trailing_space_in_rev_parse_toplevel(tmp_path: Path, mo
 
     assert validate_repo_root(repo) == repo.resolve()
     assert observed_paths == [str(Path(trailing_toplevel).resolve())]
+
+
+def test_wp5a_clean_filter_is_never_executed_during_collection(tmp_path: Path) -> None:
+    repo = tmp_path / "clean_filter_repo"
+    _init_repo(
+        repo,
+        {
+            ".gitattributes": "*.py filter=sideeffect\n",
+            "app.py": "value = 1\n",
+        },
+    )
+    marker = repo / "executed-by-scan"
+    _git(repo, "config", "filter.sideeffect.clean", "touch executed-by-scan; cat")
+    _git(repo, "config", "filter.sideeffect.required", "true")
+
+    (repo / "app.py").write_bytes(b"value = 200000  # modified size to bypass stat cache\n")
+
+    snapshot = collect_git_changes(repo, "HEAD")
+
+    assert not marker.exists()
+    assert [(e.path, e.change) for e in snapshot.entries] == [("app.py", "modified")]
+    assert (
+        read_worktree_regular_file(snapshot.repo_root, "app.py")
+        == b"value = 200000  # modified size to bypass stat cache\n"
+    )
+
+
+def test_wp5a_all_git_invocations_disable_fsmonitor_and_optional_locks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = tmp_path / "git_flags_repo"
+    _init_repo(repo, {"app.py": "value = 1\n"})
+    (repo / "app.py").write_bytes(b"value = 2\n")
+
+    observed_cmds: list[list[str]] = []
+    real_run = subprocess.run
+
+    def spy_run(cmd: list[str], *args: object, **kwargs: object) -> subprocess.CompletedProcess[bytes]:
+        observed_cmds.append(list(cmd))
+        return real_run(cmd, *args, **kwargs)  # type: ignore[call-overload]
+
+    monkeypatch.setattr("src.scanner.git_changes.subprocess.run", spy_run)
+
+    snapshot = collect_git_changes(repo, "HEAD")
+    assert [(e.path, e.change) for e in snapshot.entries] == [("app.py", "modified")]
+    assert observed_cmds
+    for cmd in observed_cmds:
+        assert "--no-optional-locks" in cmd
+        assert "core.fsmonitor=false" in cmd
+        assert "diff" not in cmd
+        assert "status" not in cmd
+
+
+def test_wp5b_cached_removed_and_gitignored_file_unchanged_on_disk_is_not_deleted(tmp_path: Path) -> None:
+    repo = tmp_path / "ignored_cached_rm_repo"
+    _init_repo(repo, {"app.py": 'password = "demo-review-123456"\n'})
+
+    _git(repo, "rm", "--cached", "-q", "app.py")
+    (repo / ".gitignore").write_bytes(b"app.py\n")
+
+    snapshot = collect_git_changes(repo, "HEAD")
+
+    # Only .gitignore was added; app.py still exists on disk with identical bytes.
+    assert [(e.path, e.change) for e in snapshot.entries] == [(".gitignore", "added")]
+
+    # Modifying the ignored retained file must report it as modified, not deleted.
+    (repo / "app.py").write_bytes(b"mode = 'clean'\n")
+    modified_snapshot = collect_git_changes(repo, "HEAD")
+    assert [(e.path, e.change) for e in modified_snapshot.entries] == [
+        (".gitignore", "added"),
+        ("app.py", "modified"),
+    ]
