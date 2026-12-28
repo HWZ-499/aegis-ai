@@ -42,6 +42,13 @@ def _scan_is_partial(stats: dict) -> bool:
     return bool(stats.get("partial", False) or _scan_error_count(stats) > 0 or _scan_errors(stats))
 
 
+def _scan_status(stats: dict) -> str:
+    raw = stats.get("status")
+    if isinstance(raw, str) and raw in {"complete", "partial", "failed", "timeout"}:
+        return raw
+    return "partial" if _scan_is_partial(stats) else "complete"
+
+
 def _sarif_position(value: Any, default: int = 1) -> int:
     """Return a positive SARIF line/column value."""
     try:
@@ -95,15 +102,18 @@ class ReportGenerator:
             JSON 格式的报告字符串
         """
         errors = _scan_errors(stats)
+        status = _scan_status(stats)
         report = {
             "project_name": self.project_name,
             "scan_time": self.scan_time,
+            "status": status,
             "summary": {
+                "status": status,
                 "total_files": stats.get("total_files", 0),
                 "scanned_files": stats.get("scanned_files", 0),
                 "files_with_issues": stats.get("files_with_issues", 0),
                 "total_issues": stats.get("total_issues", 0),
-                "scan_time_seconds": stats.get("scan_time", 0),
+                "scan_time_seconds": stats.get("scan_time_seconds", stats.get("scan_time", 0)),
                 "partial": _scan_is_partial(stats),
                 "error_count": _scan_error_count(stats),
             },

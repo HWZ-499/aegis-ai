@@ -1,12 +1,13 @@
 # incremental_scanner.py - 增量扫描器
 """
-增量扫描功能：只扫描修改的文件，提高扫描效率
-支持 Git diff 集成，只扫描变更的文件
+增量扫描功能：只扫描修改的文件，提高扫描效率。
+统一复用 git_changes 模块收集变更，不再维护第二套 Git 调用。
 """
 
+from __future__ import annotations
+
+import difflib
 import logging
-import re
-import subprocess
 import sys
 from datetime import datetime
 from pathlib import Path
@@ -17,17 +18,38 @@ _project_root = _current_dir.parent.parent.parent  # aegis-ai-core
 if str(_project_root) not in sys.path:
     sys.path.insert(0, str(_project_root))
 
+from src.scanner.git_changes import (
+    REGULAR_FILE_MODES,
+    FileEncodingError,
+    FileReadError,
+    GitCollectionError,
+    GitDiffSnapshot,
+    UnsupportedFileError,
+    collect_git_changes,
+    decode_utf8_source,
+    read_base_blob,
+    read_worktree_regular_file,
+)
 from src.scanner.project_scanner import ProjectScanner
 
 logger = logging.getLogger(__name__)
+
+_GIT_ERROR_MESSAGES: dict[str, str] = {
+    "not_repository": "Target path is not a Git repository root.",
+    "invalid_base": "Invalid or ambiguous Git base reference.",
+    "git_error": "Git is unavailable or failed while collecting repository changes.",
+}
+
+
+def _git_error_message(code: str) -> str:
+    return _GIT_ERROR_MESSAGES.get(code, "Git change collection failed.")
 
 
 class IncrementalScanner:
     """
     增量扫描器
 
-    只扫描修改的文件，提高扫描效率
-    支持 Git diff 集成
+    复用 git_changes 安全只读收集变更，对 Git 失败统一显式报错而非静默降级为“无改动”。
     """
 
     def __init__(
@@ -41,7 +63,7 @@ class IncrementalScanner:
 
         Args:
             project_path: 项目根目录路径
-            base_ref: Git 基准引用（如 'main', 'HEAD~1', 'abc123'），默认为 None（扫描未提交的更改）
+            base_ref: Git 基准引用（如 'main', 'HEAD~1', 'abc123'），默认为 None（相对 HEAD 比较工作区）
             extra_rule_dirs: 额外 DSL 规则目录（与 ProjectScanner 一致）
         """
         self.project_path = Path(project_path).resolve()
@@ -53,118 +75,79 @@ class IncrementalScanner:
             str(self.project_path),
             extra_rule_dirs=extra_rule_dirs,
         )
+        self._last_snapshot: GitDiffSnapshot | None = None
+
+    def _collect_snapshot(self) -> GitDiffSnapshot:
+        base = self.base_ref if self.base_ref else "HEAD"
+        snapshot = collect_git_changes(self.project_path, base=base)
+        self._last_snapshot = snapshot
+        return snapshot
 
     def get_changed_files(self) -> set[Path]:
         """
-        获取修改的文件列表
+        获取修改或新增的文件列表。
+
+        Git 不可用、非仓库、基准版本无效或命令失败时抛出 GitCollectionError，
+        绝不静默返回空集合或回退到全量扫描。
 
         Returns:
-            修改的文件路径集合
+            修改/新增的文件绝对路径集合。
         """
-        changed_files = set()
-
-        # 检查是否是 Git 仓库
-        if not self._is_git_repo():
-            logger.warning("不是 Git 仓库，增量扫描回退为扫描所有发现到的源码文件: %s", self.project_path)
-            return {path.resolve() for path in self.scanner._get_code_files()}
-
-        try:
-            if self.base_ref:
-                # 与指定引用比较
-                cmd = ["git", "diff", "--name-only", "--diff-filter=ACMR", self.base_ref, "HEAD"]
-            else:
-                # 扫描未提交的更改（工作区和暂存区）
-                cmd = ["git", "diff", "--name-only", "--diff-filter=ACMR", "HEAD"]
-
-            result = subprocess.run(cmd, cwd=self.project_path, capture_output=True, text=True, check=True)
-
-            # 解析输出，获取修改的文件
-            for line in result.stdout.strip().split("\n"):
-                if line.strip():
-                    file_path = self.project_path / line.strip()
-                    if file_path.exists():
-                        changed_files.add(file_path.resolve())
-
-            # 如果 base_ref 为 None，也检查暂存区的文件
-            if not self.base_ref:
-                staged_result = subprocess.run(
-                    ["git", "diff", "--cached", "--name-only", "--diff-filter=ACMR"],
-                    cwd=self.project_path,
-                    capture_output=True,
-                    text=True,
-                    check=True,
-                )
-
-                for line in staged_result.stdout.strip().split("\n"):
-                    if line.strip():
-                        file_path = self.project_path / line.strip()
-                        if file_path.exists():
-                            changed_files.add(file_path.resolve())
-
-            # 未跟踪源码文件也是“新增风险”的常见来源，不能在增量扫描中漏掉。
-            untracked_result = subprocess.run(
-                ["git", "ls-files", "--others", "--exclude-standard"],
-                cwd=self.project_path,
-                capture_output=True,
-                text=True,
-                check=True,
-            )
-            for line in untracked_result.stdout.strip().split("\n"):
-                if line.strip():
-                    file_path = self.project_path / line.strip()
-                    if file_path.exists() and file_path.suffix in self.scanner.supported_extensions:
-                        changed_files.add(file_path.resolve())
-
-        except subprocess.CalledProcessError as e:
-            logger.warning("Git 命令执行失败，增量扫描无法确定变更文件: %s", e)
-            return set()
-        except FileNotFoundError:
-            logger.warning("Git 未安装或不在 PATH 中，增量扫描无法确定变更文件")
-            return set()
-
+        snapshot = self._collect_snapshot()
+        changed_files: set[Path] = set()
+        for entry in snapshot.entries:
+            if entry.change == "deleted":
+                continue
+            file_path = (snapshot.repo_root / Path(*entry.path.split("/"))).resolve()
+            if file_path.is_file():
+                changed_files.add(file_path)
         return changed_files
 
     def get_changed_lines(self, file_path: Path) -> set[int]:
         """
-        获取指定文件在 diff 中变更的行号（1-based）。
-        用于仅报告变更行上的 findings。
+        获取指定文件相对基准版本的变更行号（1-based），由 Python difflib 计算，
+        不再额外调用 `git diff`（避免触发工作区 clean filter）。
 
         Returns:
-            变更行号集合；非 Git 或出错时返回空集合。
+            变更行号集合；新增文件或无法做行级对比时返回空集合（保留该文件全部发现）。
         """
-        if not self._is_git_repo():
-            return set()
-        try:
-            if self.base_ref:
-                cmd = ["git", "diff", "-U0", "--no-color", self.base_ref, "HEAD", "--", str(file_path)]
-            else:
-                cmd = ["git", "diff", "-U0", "--no-color", "HEAD", "--", str(file_path)]
-            result = subprocess.run(
-                cmd,
-                cwd=self.project_path,
-                capture_output=True,
-                text=True,
-                timeout=10,
-            )
-            if result.returncode != 0:
+        snapshot = self._last_snapshot
+        if snapshot is None:
+            try:
+                snapshot = self._collect_snapshot()
+            except GitCollectionError:
                 return set()
-            lines: set[int] = set()
-            for raw in result.stdout.splitlines():
-                if raw.startswith("@@ "):
-                    # @@ -old_start,old_count +new_start,new_count @@
-                    m = re.search(r"\+(\d+)(?:,(\d+))?", raw)
-                    if m:
-                        start = int(m.group(1))
-                        span = int(m.group(2)) if m.group(2) else 1
-                        for i in range(start, start + span):
-                            lines.add(i)
-            return lines
-        except (subprocess.CalledProcessError, FileNotFoundError, subprocess.TimeoutExpired, ValueError):
+
+        try:
+            rel_path = file_path.resolve().relative_to(snapshot.repo_root).as_posix()
+        except ValueError:
             return set()
+
+        entry = next((item for item in snapshot.entries if item.path == rel_path), None)
+        if entry is None or entry.change != "modified":
+            return set()
+        if entry.base_mode not in REGULAR_FILE_MODES or entry.base_oid is None:
+            return set()
+
+        try:
+            before_text = decode_utf8_source(read_base_blob(snapshot.repo_root, entry.base_oid))
+            after_text = decode_utf8_source(read_worktree_regular_file(snapshot.repo_root, entry.path))
+        except (FileReadError, FileEncodingError, UnsupportedFileError):
+            return set()
+
+        before_lines = before_text.splitlines()
+        after_lines = after_text.splitlines()
+        matcher = difflib.SequenceMatcher(a=before_lines, b=after_lines)
+        changed_lines: set[int] = set()
+        for tag, _i1, _i2, j1, j2 in matcher.get_opcodes():
+            if tag in {"replace", "insert"}:
+                for line_no in range(j1 + 1, j2 + 1):
+                    changed_lines.add(line_no)
+        return changed_lines
 
     def scan_incremental(self, verbose: bool = False) -> dict[str, list[dict]]:
         """
-        执行增量扫描
+        执行增量扫描。
 
         Args:
             verbose: 是否显示详细信息
@@ -172,14 +155,17 @@ class IncrementalScanner:
         Returns:
             扫描结果字典
         """
-        with self.scanner.scan_session():
-            return self._scan_incremental_impl(verbose)
-
-    def _scan_incremental_impl(self, verbose: bool = False) -> dict[str, list[dict]]:
-        """Execute an incremental scan inside the scanner lifecycle."""
-        # 获取修改的文件
         changed_files = self.get_changed_files()
+        with self.scanner.scan_session():
+            return self._scan_incremental_impl(changed_files, verbose=verbose)
 
+    def _scan_incremental_impl(
+        self,
+        changed_files: set[Path],
+        *,
+        verbose: bool = False,
+    ) -> dict[str, list[dict]]:
+        """Execute an incremental scan inside the scanner lifecycle."""
         if not changed_files:
             if verbose:
                 print("ℹ️  没有检测到修改的文件")
@@ -190,15 +176,13 @@ class IncrementalScanner:
             for f in sorted(changed_files):
                 print(f"   - {f.relative_to(self.project_path)}")
 
-        # 只扫描修改的文件
-        results = {}
+        results: dict[str, list[dict]] = {}
         total_files = len(changed_files)
 
-        for idx, file_path in enumerate(changed_files, 1):
+        for idx, file_path in enumerate(sorted(changed_files), 1):
             if verbose:
                 print(f"   扫描进度: {idx}/{total_files}")
 
-            # 检查文件扩展名是否支持
             if file_path.suffix not in self.scanner.supported_extensions:
                 continue
 
@@ -221,78 +205,95 @@ class IncrementalScanner:
 
     def scan_with_stats(self, verbose: bool = False) -> tuple[dict[str, list[dict]], dict]:
         """
-        执行增量扫描并返回统计信息
+        执行增量扫描并返回带统一状态模型（status）的统计信息。
 
-        Args:
-            verbose: 是否显示详细信息
-
-        Returns:
-            (扫描结果字典, 统计信息字典)
+        Git 失败时绝不静默返回“无改动”，一律返回 `status="failed"` 与非零 `error_count`。
         """
         start_time = datetime.now()
 
-        # 获取修改的文件
-        changed_files = self.get_changed_files()
-
-        if not changed_files:
+        try:
+            changed_files = self.get_changed_files()
+        except GitCollectionError as exc:
+            message = _git_error_message(exc.code)
+            scan_time = (datetime.now() - start_time).total_seconds()
             stats = {
                 "scan_type": "incremental",
-                "base_ref": self.base_ref or "working directory",
+                "status": "failed",
+                "error": exc.code,
+                "error_message": message,
+                "base_ref": self.base_ref or "HEAD",
                 "changed_files": 0,
                 "total_files": 0,
                 "scanned_files": 0,
                 "files_with_issues": 0,
                 "total_issues": 0,
-                "scan_time_seconds": 0.0,
+                "scan_time_seconds": scan_time,
+                "partial": False,
+                "error_count": 1,
+                "errors": [
+                    {
+                        "file": "<git>",
+                        "phase": "git",
+                        "code": exc.code,
+                        "message": message,
+                    }
+                ],
+            }
+            return {}, stats
+
+        if not changed_files:
+            scan_time = (datetime.now() - start_time).total_seconds()
+            stats = {
+                "scan_type": "incremental",
+                "status": "complete",
+                "base_ref": self.base_ref or "HEAD",
+                "changed_files": 0,
+                "total_files": 0,
+                "scanned_files": 0,
+                "files_with_issues": 0,
+                "total_issues": 0,
+                "scan_time_seconds": scan_time,
                 "partial": False,
                 "error_count": 0,
                 "errors": [],
             }
             return {}, stats
 
-        # 执行扫描
-        results = self.scan_incremental(verbose=verbose)
+        with self.scanner.scan_session():
+            results = self._scan_incremental_impl(changed_files, verbose=verbose)
         scan_stats = self.scanner.get_stats()
 
-        # 计算统计信息
         total_issues = sum(len(findings) for findings in results.values())
         files_with_issues = len(results)
-
         scan_time = (datetime.now() - start_time).total_seconds()
+        error_count = int(scan_stats.get("error_count", 0) or 0)
+        is_partial = bool(scan_stats.get("partial", False) or error_count > 0)
 
         stats = {
             "scan_type": "incremental",
-            "base_ref": self.base_ref or "working directory",
+            "status": "partial" if is_partial else "complete",
+            "base_ref": self.base_ref or "HEAD",
             "changed_files": len(changed_files),
+            "total_files": len(changed_files),
             "scanned_files": len(changed_files),
             "files_with_issues": files_with_issues,
             "total_issues": total_issues,
             "scan_time_seconds": scan_time,
-            "partial": scan_stats.get("partial", False),
-            "error_count": scan_stats.get("error_count", 0),
+            "partial": is_partial,
+            "error_count": error_count,
             "errors": scan_stats.get("errors", []),
         }
 
         return results, stats
 
     def _is_git_repo(self) -> bool:
-        """检查是否是 Git 仓库"""
+        """检查是否是 Git 仓库（保留兼容方法）。"""
         git_dir = self.project_path / ".git"
-        return git_dir.exists() and git_dir.is_dir()
+        return git_dir.exists()
 
 
 def scan_incremental(project_path: str, base_ref: str | None = None, verbose: bool = False) -> dict[str, list[dict]]:
-    """
-    便捷函数：执行增量扫描
-
-    Args:
-        project_path: 项目根目录路径
-        base_ref: Git 基准引用（可选）
-        verbose: 是否显示详细信息
-
-    Returns:
-        扫描结果字典
-    """
+    """便捷函数：执行增量扫描。"""
     scanner = IncrementalScanner(project_path, base_ref=base_ref)
     return scanner.scan_incremental(verbose=verbose)
 
@@ -310,6 +311,13 @@ if __name__ == "__main__":
     scanner = IncrementalScanner(args.project_path, base_ref=args.base_ref)
     results, stats = scanner.scan_with_stats(verbose=args.verbose)
 
+    if stats.get("status") == "failed":
+        print(
+            f"Error: incremental scan failed ({stats.get('error', 'git_error')}): {stats.get('error_message', '')}",
+            file=sys.stderr,
+        )
+        sys.exit(2)
+
     print("\n" + "=" * 70)
     print("📊 增量扫描统计:")
     print("=" * 70)
@@ -322,3 +330,6 @@ if __name__ == "__main__":
     print(f"总问题数: {stats['total_issues']}")
     print(f"扫描耗时: {stats['scan_time_seconds']:.2f} 秒")
     print("=" * 70)
+    if stats.get("error_count", 0) > 0:
+        sys.exit(2)
+    sys.exit(1 if stats["total_issues"] > 0 else 0)
