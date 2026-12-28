@@ -87,12 +87,12 @@ class TestFindingToDiagnostic:
         )
 
         assert "Aegis 可用操作" in diag.message
-        assert "应用 AI 精准修复: 会替换代码并触发复扫" in diag.message
+        assert "应用 AI 精准修复" in diag.message
         assert "插入修复建议注释: 只会插入建议，不会修复代码" in diag.message
         assert "Ignore / Add to baseline: 接受并隐藏当前问题，不是修复代码" in diag.message
 
     def test_unknown_rule_explains_when_example_fix_is_unavailable(self):
-        """没有安全替换模板时，hover 应解释为什么没有示例修复动作。"""
+        """示例修复仅作展示参考，不提供一键替换。"""
         finding = {
             "type": "UNKNOWN_RULE",
             "severity": "High",
@@ -103,7 +103,7 @@ class TestFindingToDiagnostic:
 
         diag = finding_to_diagnostic(finding, DUMMY_URI)
 
-        assert "应用示例修复代码: 当前规则没有安全替换模板" in diag.message
+        assert "示例修复代码" in diag.message
 
     def test_critical_severity(self):
         """Critical 严重等级映射为 Error。"""

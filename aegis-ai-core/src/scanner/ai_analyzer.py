@@ -31,7 +31,7 @@ from ..ai import (
     build_default_gateway,
     resolve_fallback_order,
 )
-from .local_fix import _build_local_cpp_fix_replacement, _coerce_line_number
+from .local_fix import _build_local_cpp_fix_replacement, _coerce_line_number, is_cpp_context
 
 logger = logging.getLogger(__name__)
 
@@ -370,6 +370,9 @@ class AIAnalysisResult:
     fixed_code: str | None = field(default=None)  # AI 生成的完整修复代码（可直接参考）
     fix_start_line: int | None = field(default=None)  # 建议替换的起始行（基于文件行号）
     fix_end_line: int | None = field(default=None)  # 建议替换的结束行
+    fix_start_character: int | None = field(default=None)  # AST 节点起始列（0-based）
+    fix_end_character: int | None = field(default=None)  # AST 节点结束列（0-based）
+    applicable: bool = field(default=False)  # 仅通过 WP7 四项安全门禁的修复为 True
     error_code: str | None = field(default=None)  # 结构化错误码（用于 UI 反馈）
     error_message: str | None = field(default=None)  # 可直接展示给用户的错误描述
     status: str = field(default="complete")  # complete / failed / skipped
@@ -557,6 +560,16 @@ class AIAnalyzer:
         )
         if cache_key in self._cache:
             return self._cache[cache_key]
+
+        if is_cpp_context(finding, language):
+            return self._error_analysis(
+                finding,
+                "cpp_apply_disabled",
+                "C/C++ automatic fix application is disabled. Review the text remediation suggestion manually.",
+                explanation="C/C++ 自动应用修复已禁用，仅提供文本修复建议供人工审阅。",
+                fix_suggestion=str(finding.get("details") or "请根据安全建议人工修复该 C/C++ 问题。"),
+                fixed_code=None,
+            )
 
         local_result = build_local_fix_analysis(
             finding,

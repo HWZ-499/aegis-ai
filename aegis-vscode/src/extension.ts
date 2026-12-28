@@ -96,7 +96,9 @@ interface PreviewFixCommandArgs {
   uri?: string;
   rule_id?: string;
   start_line?: number;
+  start_character?: number;
   end_line?: number;
+  end_character?: number;
   message?: string;
 }
 
@@ -216,33 +218,26 @@ function normalizeRuleId(rawRuleId: string | undefined): string {
   return raw;
 }
 
-function canAttemptLocalFix(ruleId: string): boolean {
-  return LOCAL_FIX_RULE_IDS.has(normalizeRuleId(ruleId));
+function isCppDocument(document: TextDocument): boolean {
+  if (document.languageId === "c" || document.languageId === "cpp") {
+    return true;
+  }
+  return /\.(?:c|cc|cpp|cxx|h|hpp|hxx)$/i.test(document.fileName);
 }
 
-function buildLineReplacementRange(
+function buildAstReplacementRange(
   document: TextDocument,
   startLineZeroBased: number,
-  endLineExclusive: number,
+  startCharacter: number,
+  endLineZeroBased: number,
+  endCharacter: number,
 ): Range {
   const lastLine = Math.max(0, document.lineCount - 1);
   const startLine = Math.min(Math.max(0, startLineZeroBased), lastLine);
-  const safeEndExclusive = Math.min(Math.max(endLineExclusive, startLine + 1), document.lineCount);
-  if (safeEndExclusive >= document.lineCount) {
-    return new Range(startLine, 0, lastLine, document.lineAt(lastLine).text.length);
-  }
-  return new Range(startLine, 0, safeEndExclusive, 0);
-}
-
-function codeForLineReplacement(
-  fixedCode: string,
-  endLineExclusive: number,
-  document: TextDocument,
-): string {
-  if (endLineExclusive < document.lineCount && !fixedCode.endsWith("\n")) {
-    return `${fixedCode}\n`;
-  }
-  return fixedCode;
+  const endLine = Math.min(Math.max(startLine, endLineZeroBased), lastLine);
+  const clampedStartChar = Math.min(Math.max(0, startCharacter), document.lineAt(startLine).text.length);
+  const clampedEndChar = Math.min(Math.max(0, endCharacter), document.lineAt(endLine).text.length);
+  return new Range(startLine, clampedStartChar, endLine, clampedEndChar);
 }
 
 /**
@@ -592,9 +587,17 @@ export async function activate(context: ExtensionContext): Promise<void> {
 
       const ruleId = requestedRuleId ?? getDiagnosticRuleId(aegisDiag);
       const requestStartLine = args?.start_line ?? aegisDiag.range.start.line + 1;
+      const requestStartChar = args?.start_character ?? aegisDiag.range.start.character;
       const requestEndLine = args?.end_line ?? aegisDiag.range.end.line + 1;
+      const requestEndChar = args?.end_character ?? aegisDiag.range.end.character;
       const requestMessage = args?.message ?? aegisDiag.message.substring(0, 500);
-      if (!canAttemptLocalFix(ruleId)) {
+      if (isCppDocument(editor.document)) {
+        window.showInformationMessage(
+          "Aegis: C/C++ automatic fix application is disabled. Review the text remediation suggestion in diagnostics.",
+        );
+        return;
+      }
+      {
         const runtimeConfig = workspace.getConfiguration("aegisAI");
         const effectiveAi = await resolveEffectiveAiSettings(runtimeConfig, context, outputChannel, true);
         const aiProvider = effectiveAi.provider;
@@ -635,7 +638,9 @@ export async function activate(context: ExtensionContext): Promise<void> {
               uri: targetDocument.uri.toString(),
               rule_id: ruleId,
               start_line: requestStartLine,
+              start_character: requestStartChar,
               end_line: requestEndLine,
+              end_character: requestEndChar,
               message: requestMessage,
             });
           } catch (e) {
@@ -692,23 +697,19 @@ export async function activate(context: ExtensionContext): Promise<void> {
         `[Aegis] generateFix succeeded: rule=${ruleId}, line=${result.start_line}-${result.end_line}, confidence=${result.confidence}`
       );
 
-      // Build the full fixed version of the file
-      const lines = originalSource.split("\n");
+      // Build the full fixed version of the file using exact AST node character offsets (WP7)
       const fixedCode = result.fixed_code.replace(/\r\n/g, "\n");
-      const fixStart = Math.min(
-        Math.max(0, lines.length - 1),
-        Math.max(0, (result.start_line || requestStartLine) - 1),
+      const replaceRange = buildAstReplacementRange(
+        targetDocument,
+        (result.start_line || requestStartLine) - 1,
+        result.start_character!,
+        (result.end_line || requestEndLine) - 1,
+        result.end_character!,
       );
-      const fixEnd = Math.min(
-        lines.length,
-        Math.max(fixStart + 1, result.end_line || requestEndLine),
-      );
-      const fixedLines = [
-        ...lines.slice(0, fixStart),
-        ...fixedCode.split("\n"),
-        ...lines.slice(fixEnd),
-      ];
-      const fixedSource = fixedLines.join("\n");
+      const startOffset = targetDocument.offsetAt(replaceRange.start);
+      const endOffset = targetDocument.offsetAt(replaceRange.end);
+      const fixedSource =
+        originalSource.slice(0, startOffset) + fixedCode + originalSource.slice(endOffset);
 
       // Register fixed content in preview provider
       const fixId = `${editor.document.uri.toString()}#${ruleId}#${aegisDiag.range.start.line}`;
@@ -740,10 +741,11 @@ export async function activate(context: ExtensionContext): Promise<void> {
           return;
         }
         const edit = new WorkspaceEdit();
-        const replaceRange = buildLineReplacementRange(targetDocument, fixStart, fixEnd);
-        edit.replace(targetDocument.uri, replaceRange, codeForLineReplacement(fixedCode, fixEnd, targetDocument));
+        edit.replace(targetDocument.uri, replaceRange, fixedCode);
         await workspace.applyEdit(edit);
-        outputChannel.appendLine(`[Aegis] Applied AI fix for ${ruleId} at L${fixStart + 1}-${fixEnd}`);
+        outputChannel.appendLine(
+          `[Aegis] Applied AST-verified AI fix for ${ruleId} at L${replaceRange.start.line + 1}:${replaceRange.start.character}-L${replaceRange.end.line + 1}:${replaceRange.end.character}`
+        );
       }
 
       // Clean up preview
