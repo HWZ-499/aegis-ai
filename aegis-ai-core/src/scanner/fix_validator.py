@@ -369,10 +369,12 @@ def _finding_matches_selected_location(
         return False
     cand_s_line, cand_e_line = _finding_line_span(candidate)
     targ_s_line, targ_e_line = _finding_line_span(target_finding)
-    if cand_e_line < targ_s_line or cand_s_line > targ_e_line:
-        return False
     cand_sc, cand_ec = _finding_char_span(candidate, source_lines)
     targ_sc, targ_ec = _finding_char_span(target_finding, source_lines)
+    if targ_s_line == targ_e_line and (targ_sc is None or targ_ec is None):
+        return cand_s_line == targ_s_line
+    if cand_e_line < targ_s_line or cand_s_line > targ_e_line:
+        return False
     if cand_sc is not None and cand_ec is not None and targ_sc is not None and targ_ec is not None:
         if cand_e_line == targ_s_line and cand_ec <= targ_sc:
             return False
@@ -529,6 +531,25 @@ def validate_applicable_fix(
         return FixValidationResult(
             applicable=False,
             rejection_reason="Fix rejected: target finding could not be reproduced under the active rule configuration.",
+        )
+
+    # Confirm the edit range actually overlaps at least one reproduced target finding using its resolved span.
+    if not any(
+        _ranges_overlap(
+            *_resolved_finding_line_span(item, before_lines, before_line_end_map)[:1],
+            _finding_char_span(item, before_lines)[0],
+            _resolved_finding_line_span(item, before_lines, before_line_end_map)[1],
+            _finding_char_span(item, before_lines)[1],
+            start_line,
+            start_character,
+            end_line,
+            end_character,
+        )
+        for item in matched_before_targets
+    ):
+        return FixValidationResult(
+            applicable=False,
+            rejection_reason="Fix rejected: replacement range does not overlap the selected finding.",
         )
 
     # WP-R (3b): Location-aware matching accounting for edit line delta (never rely on file-wide counts).

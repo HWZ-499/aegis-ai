@@ -80,6 +80,24 @@ def _iter_ast_nodes_with_stmt_span(
     return ordered
 
 
+def _resolve_finding_ast_span(
+    node: ast.AST,
+    stmt_span: tuple[int, int, int, int | None] | None,
+) -> tuple[int, int, int, int] | None:
+    """Resolve an exact UTF-8 byte AST span for a visited Python node."""
+    if stmt_span is not None and stmt_span[3] is not None:
+        return (stmt_span[0], stmt_span[1], stmt_span[2], stmt_span[3])
+    if hasattr(node, "body") or hasattr(node, "cases"):
+        return None
+    lineno = getattr(node, "lineno", None)
+    col = getattr(node, "col_offset", None)
+    end_lineno = getattr(node, "end_lineno", None)
+    end_col = getattr(node, "end_col_offset", None)
+    if isinstance(lineno, int) and isinstance(col, int) and isinstance(end_lineno, int) and isinstance(end_col, int):
+        return (lineno, col, end_lineno, end_col)
+    return None
+
+
 # Tree-sitter 导入（Python 分析器也需要它来运行 TaintAnalyzer）
 try:
     from tree_sitter import Parser
@@ -169,10 +187,12 @@ class PythonAnalyzer:
             try:
                 for node, stmt_span in _iter_ast_nodes_with_stmt_span(stdlib_tree):
                     context._current_node_span = stmt_span
+                    context._current_finding_span = _resolve_finding_ast_span(node, stmt_span)
                     for rule in self.rules:
                         rule.visit(node, context)
             finally:
                 context._current_node_span = None
+                context._current_finding_span = None
         else:
             for node in ast.walk(stdlib_tree):
                 for rule in self.rules:

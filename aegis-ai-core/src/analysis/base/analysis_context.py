@@ -128,10 +128,11 @@ class AnalysisContext:
     # 去重键集合：防止同一 (rule_id, line, type) 重复报告（默认旧语义）
     _seen_keys: set[tuple[str, int, str]] = field(default_factory=set, repr=False)
 
-    # 可选按位置去重（仅由 P1 analyze_detailed 启用）：保留同行不同语句/节点位置的独立命中，
+    # 可选按位置去重（仅由 P1 analyze_detailed / 修复验证启用）：保留同行不同语句/节点位置的独立命中，
     # 仍抑制同一位置的重复上报。默认 False，完全保持旧入口语义。
     _position_aware_dedup: bool = field(default=False, repr=False)
     _current_node_span: tuple[int, int, int, int | None] | None = field(default=None, repr=False)
+    _current_finding_span: tuple[int, int, int, int] | None = field(default=None, repr=False)
     _seen_position_keys: set[tuple[str, int, str, tuple[int, int, int, int | None] | None]] = field(
         default_factory=set, repr=False
     )
@@ -252,6 +253,37 @@ class AnalysisContext:
                 explicit_span = (sl, sc, el, ec if isinstance(ec, int) else None)
             if self._is_duplicate_finding(rule_id, line, vuln_type, column, explicit_span):
                 return
+
+            if (
+                self._position_aware_dedup
+                and (explicit_span is None or explicit_span[3] is None)
+                and self._current_finding_span is not None
+            ):
+                fs_line, fs_byte_col, fe_line, fe_byte_col = self._current_finding_span
+                if line == 0 or fs_line <= line <= fe_line:
+                    source_text = self.extras.get("source")
+                    if isinstance(source_text, str):
+                        source_lines = split_source_lines(
+                            source_text,
+                            normalize_cr=(self.language == "python"),
+                        )
+                        s_utf16 = (
+                            byte_col_to_utf16_col(source_lines[fs_line - 1], fs_byte_col)
+                            if 1 <= fs_line <= len(source_lines)
+                            else fs_byte_col
+                        )
+                        e_utf16 = (
+                            byte_col_to_utf16_col(source_lines[fe_line - 1], fe_byte_col)
+                            if 1 <= fe_line <= len(source_lines)
+                            else fe_byte_col
+                        )
+                    else:
+                        s_utf16 = fs_byte_col
+                        e_utf16 = fe_byte_col
+                    finding["start_line"] = fs_line
+                    finding["start_character"] = s_utf16
+                    finding["end_line"] = fe_line
+                    finding["end_character"] = e_utf16
 
             finding.setdefault("file", str(self.file_path))
             finding.setdefault("file_path", str(self.file_path))

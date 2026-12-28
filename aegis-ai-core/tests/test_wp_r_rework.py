@@ -556,3 +556,74 @@ def test_wpr_fix_validator_handles_multiline_python_sink_with_incomplete_span() 
         end_character=5,
     )
     assert unrelated.applicable is False, "Edit outside multi-line sink span must be rejected"
+
+
+def test_wpr_fix_validator_preserves_python_sibling_on_closing_line_of_multiline_call() -> None:
+    """PR #18 Codex: fixing a multiline Python call must not classify an untouched closing-line sibling as inside."""
+    source = "import os\nos.system(\n    input()\n); os.system(input())\n"
+    finding_first = {
+        "type": "RCE_COMMAND_EXEC",
+        "rule_id": "RCE_COMMAND_EXEC_PY_AST",
+        "severity": "Critical",
+        "line": 2,
+        "start_line": 2,
+        "end_line": 2,
+        "file": "siblings.py",
+        "language": "python",
+    }
+
+    # 1. Valid fix replacing only the first multiline os.system(...) with print(input()):
+    #    the second call shifts to line 2 but stays outside the replacement span -> MUST be accepted.
+    valid = validate_applicable_fix(
+        source=source,
+        file_path="siblings.py",
+        language="python",
+        finding=finding_first,
+        replacement_code="print(input())",
+        start_line=2,
+        start_character=0,
+        end_line=4,
+        end_character=1,
+    )
+    assert valid.applicable is True, f"Valid fix with closing-line sibling rejected: {valid.rejection_reason}"
+    assert valid.updated_source == "import os\nprint(input()); os.system(input())\n"
+
+    # 2. Cheating fix targeting the second sibling on line 4 while leaving the selected line-2 finding intact
+    #    MUST be rejected.
+    second_start = len("); ")
+    second_end = len("); os.system(input())")
+    cheating = validate_applicable_fix(
+        source=source,
+        file_path="siblings.py",
+        language="python",
+        finding=finding_first,
+        replacement_code="print(input())",
+        start_line=4,
+        start_character=second_start,
+        end_line=4,
+        end_character=second_end,
+    )
+    assert cheating.applicable is False, "Editing untouched sibling instead of selected multiline finding must fail"
+
+    # 3. Valid fix when the second sibling on line 4 IS the selected finding -> MUST be accepted.
+    finding_second = {
+        **finding_first,
+        "line": 4,
+        "start_line": 4,
+        "end_line": 4,
+    }
+    valid_second = validate_applicable_fix(
+        source=source,
+        file_path="siblings.py",
+        language="python",
+        finding=finding_second,
+        replacement_code="print(input())",
+        start_line=4,
+        start_character=second_start,
+        end_line=4,
+        end_character=second_end,
+    )
+    assert valid_second.applicable is True, (
+        f"Valid fix on closing-line sibling rejected: {valid_second.rejection_reason}"
+    )
+    assert valid_second.updated_source == "import os\nos.system(\n    input()\n); print(input())\n"
