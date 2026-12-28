@@ -10,6 +10,10 @@ Rule:
 
 from __future__ import annotations
 
+import re
+
+_UNIVERSAL_LINES_KEEPENDS_RE = re.compile(r"[^\r\n]*(?:\r\n|\n|\r)|[^\r\n]+")
+
 
 def normalize_source_newlines(source: str) -> str:
     """Normalize CRLF/CR to LF without splitting on \\f, \\v, \\x85, \\u2028, or \\u2029."""
@@ -26,11 +30,15 @@ def split_source_lines(
 
     - With ``normalize_cr=False`` (default), splits strictly on ``\\n`` (stripping a single trailing ``\\r``
       from ``\\r\\n`` when ``keepends=False``), matching Tree-sitter's exact row boundaries.
-    - With ``normalize_cr=True``, first normalizes ``\\r\\n`` and standalone ``\\r`` to ``\\n``, matching
-      ``ProjectScanner._read_source_file()`` and Python's universal newlines.
+    - With ``normalize_cr=True``, splits on ``\\r\\n``, ``\\n``, and standalone ``\\r`` (matching
+      ``ProjectScanner._read_source_file()`` and Python's universal newlines). When ``keepends=True``,
+      original newline sequences (including 2-char ``\\r\\n``) are preserved verbatim so character offsets
+      into ``source`` remain exact.
     """
     if not source:
         return []
+    if normalize_cr and keepends:
+        return _UNIVERSAL_LINES_KEEPENDS_RE.findall(source)
     text = normalize_source_newlines(source) if normalize_cr else source
     raw_parts = text.split("\n")
     has_trailing_nl = text.endswith("\n")

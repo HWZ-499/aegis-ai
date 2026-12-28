@@ -402,3 +402,31 @@ def test_wpr_pr12_ai_summary_reports_skipped_when_no_reviews_executed() -> None:
     assert summary["completed_count"] == 0
     assert summary["skipped_count"] == 1
     assert "未执行" in summary["note"] or "跳过" in summary["note"]
+
+
+def test_wpr_fix_validator_preserves_crlf_newline_widths_for_python_edits() -> None:
+    """PR #18 Codex: CRLF newlines before an edited Python AST node must preserve exact 2-char widths."""
+    source = "import os\r\nos.system(input())\r\n"
+    finding = {
+        "type": "RCE_COMMAND_EXEC",
+        "rule_id": "RCE_COMMAND_EXEC_PY_AST",
+        "severity": "Critical",
+        "line": 2,
+        "start_line": 2,
+        "end_line": 2,
+        "file": "crlf_app.py",
+        "language": "python",
+    }
+    res = validate_applicable_fix(
+        source=source,
+        file_path="crlf_app.py",
+        language="python",
+        finding=finding,
+        replacement_code="print(input())",
+        start_line=2,
+        start_character=0,
+        end_line=2,
+        end_character=len("os.system(input())"),
+    )
+    assert res.applicable is True, f"Valid CRLF fix rejected: {res.rejection_reason}"
+    assert res.updated_source == "import os\r\nprint(input())\r\n"
