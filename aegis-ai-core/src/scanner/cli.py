@@ -367,6 +367,8 @@ def main(argv: list[str] | None = None):
                 if args.verbose:
                     if ai_summary.get("status") == "failed":
                         print(f"⚠️ AI 复核未执行（状态: failed，提供商: {ai_analyzer.provider}）")
+                    elif ai_summary.get("status") == "skipped":
+                        print(f"ℹ️ {ai_summary.get('note') or 'AI 复核已跳过'}")
                     else:
                         providers_label = ", ".join(ai_summary.get("providers_used") or [ai_analyzer.provider])
                         print(

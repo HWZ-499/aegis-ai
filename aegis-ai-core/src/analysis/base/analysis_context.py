@@ -16,7 +16,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 
-from .encoding_utils import byte_col_to_utf16_col
+from .encoding_utils import byte_col_to_utf16_col, split_source_lines
 
 if TYPE_CHECKING:
     from src.core.models import Finding
@@ -71,7 +71,7 @@ def tree_sitter_node_to_range(node: Any, source: str | None = None) -> dict[str,
     start_col = start[1]
     end_col = end[1]
     if source is not None:
-        lines = source.splitlines()
+        lines = split_source_lines(source)
         if 1 <= start_line <= len(lines):
             start_col = byte_col_to_utf16_col(lines[start_line - 1], start_col)
         if 1 <= end_line <= len(lines):
@@ -221,7 +221,7 @@ class AnalysisContext:
             if col_encoding == "utf8_byte":
                 source_text = self.extras.get("source")
                 if isinstance(source_text, str):
-                    source_lines = source_text.splitlines()
+                    source_lines = split_source_lines(source_text)
                     s_line = finding.get("start_line")
                     s_char = finding.get("start_character")
                     if isinstance(s_line, int) and isinstance(s_char, int) and 1 <= s_line <= len(source_lines):

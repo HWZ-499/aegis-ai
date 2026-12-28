@@ -1284,7 +1284,7 @@ def create_server() -> LanguageServer:
         except (RuntimeError, KeyError):
             return None
 
-        finding_like = {
+        finding_like: dict[str, Any] = {
             "type": rule_id,
             "severity": "High",
             "file": file_path,
@@ -1294,6 +1294,10 @@ def create_server() -> LanguageServer:
             "details": message,
             "language": lang,
         }
+        if isinstance(start_character, int) and not isinstance(start_character, bool) and start_character >= 0:
+            finding_like["start_character"] = start_character
+        if isinstance(end_character, int) and not isinstance(end_character, bool) and end_character >= 0:
+            finding_like["end_character"] = end_character
         if AI_ANALYZER_AVAILABLE and build_local_fix_analysis is not None:
             local_result = build_local_fix_analysis(finding_like, source, lang)
             if local_result is not None and local_result.fixed_code:
@@ -1323,7 +1327,7 @@ def create_server() -> LanguageServer:
                 "AI provider is not configured. Set Aegis › AI: Provider and the matching API key.",
             )
 
-        cache_key = (fix_uri, rule_id, start_line)
+        cache_key = (fix_uri, rule_id, start_line, start_character, end_line, end_character)
         ai_cache = getattr(server, "_ai_cache", {})
         result = ai_cache.get(cache_key) if ai_cache else None
 
@@ -1355,6 +1359,13 @@ def create_server() -> LanguageServer:
                 "AI reviewed this finding but did not return a safe replacement.",
             )
 
+        extra_rule_dirs: list[Path] | None = None
+        rules_allowed_root: Path | None = None
+        try:
+            extra_rule_dirs, rules_allowed_root = _resolve_lsp_rule_dirs(file_path, _workspace_ctx)
+        except RuntimeError as e:
+            logger.debug("Resolving rules_dirs for generateFix validation: %s", e)
+
         validation = validate_applicable_fix(
             source=source,
             file_path=file_path,
@@ -1370,6 +1381,9 @@ def create_server() -> LanguageServer:
             if result.fix_end_character is not None
             else (int(end_character) if isinstance(end_character, int) else None),
             is_example=False,
+            extra_rule_dirs=extra_rule_dirs,
+            rules_allowed_root=rules_allowed_root,
+            disabled_rules=set(_workspace_ctx.disabled_rules),
         )
         if not validation.applicable:
             return _error_response(

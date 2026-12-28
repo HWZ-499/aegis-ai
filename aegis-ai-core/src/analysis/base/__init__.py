@@ -20,7 +20,9 @@ from .encoding_utils import (
     byte_offset_to_char_offset,
     char_col_to_utf16_col,
     line_utf16_length,
+    normalize_source_newlines,
     slice_utf8_bytes,
+    split_source_lines,
     utf16_col_to_char_col,
 )
 from .file_context import is_likely_seed_or_migration
@@ -45,6 +47,8 @@ __all__ = [
     "byte_offset_to_char_offset",
     "char_col_to_utf16_col",
     "line_utf16_length",
+    "normalize_source_newlines",
     "slice_utf8_bytes",
+    "split_source_lines",
     "utf16_col_to_char_col",
 ]
