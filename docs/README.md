@@ -6,6 +6,7 @@ This folder keeps the product-facing technical material for Aegis AI.
 |---|---|
 | [Verification Guide](VERIFICATION_GUIDE.md) | Local checks for CLI, reports, LSP, and IDE behavior |
 | [Detection Quality](technical/DETECTION_QUALITY.md) | Benchmark workflow, Recall / Precision / F1, FP/FN governance |
+| [WP9 Taint v2 Evaluation](technical/WP9_TAINT_V2_EVALUATION.md) | Experimental Stage A taint-engine v2 vs v1 real-project benchmark report |
 | [Optimization Roadmap](OPTIMIZATION_ROADMAP.md) | O1–O10 status, acceptance criteria, benchmarks, and mandatory documentation updates |
 | [Maintenance Policy](MAINTENANCE.md) | Versioning, support window, compatibility rules, release gates, and component tags |
 | [Release Checklist](RELEASE_CHECKLIST.md) | External prerequisites, dry runs, component tags, publishing, and post-release verification |

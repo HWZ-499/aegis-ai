@@ -44,7 +44,7 @@ Aegis AI catches common application security issues while you write code. It run
 | Python | AST rules, framework-aware sources and sinks, IDE and CLI support |
 | PHP | Tree-sitter AST rules and taint-aware checks |
 | Java / Go | Core multi-language rule support |
-| C / C++ | Basic scan path support; not yet full AST or taint coverage |
+| C / C++ | Basic scan path support; automatic fix application is disabled (text remediation guidance only) |
 
 Detected categories include SQL injection, NoSQL injection, XSS, command execution, path traversal, deserialization, SSRF, open redirect, hardcoded credentials, and buffer overflow patterns.
 
@@ -75,6 +75,37 @@ $env:OLLAMA_MODEL = "qwen2.5-coder"
 
 Code action requests are explicit user actions. Opening a file or viewing a diagnostic does not automatically send code to an AI provider.
 
+## Security Guarantees & Policies
+
+### Unified CLI Exit Codes & Status Model
+
+Every scan result carries an explicit `status` (`complete`, `partial`, `failed`, or `timeout`). Only `complete` scans update caches or count as clean; timeouts, parse failures, and Git failures never degrade silently to "0 findings" or "no changes".
+
+| Exit code | Meaning |
+|---:|---|
+| `0` | Scan completed (`status=complete`) with no findings (or `--no-fail-on-findings` set on a complete scan) |
+| `1` | Scan completed (`status=complete`) with one or more findings |
+| `2` | Scan incomplete or failed (`partial` / `failed` / `timeout`), regardless of any partial findings |
+
+### Untrusted Repository Policy
+
+Files inside a scanned repository (`.env`, `.gitattributes`, repository-local Git config, and custom rule files) are treated as untrusted inputs and cannot redirect network endpoints or trigger command execution:
+
+- Incremental change collection reads base blobs via `git ls-tree` + `git cat-file --batch` (without `--filters` or `--textconv`), reads working-tree files directly in Python without following symlinks, and invokes Git with `-c core.fsmonitor=false --no-optional-locks` so repository `.gitattributes` clean filters and fsmonitor hooks are never executed.
+- Workspace `.env` files cannot override AI provider destinations (`AI_PROVIDER`, `AI_BASE_URL`, `*_API_KEY`, etc.).
+
+### AI Data Egress Policy
+
+- AI endpoints and credentials are loaded strictly from user-level configuration, VS Code user-level settings, or environment variables already present when Aegis starts. Workspace `.env` and workspace-level settings cannot override `provider`, `base_url`, or `api_key` (non-sensitive workspace options are allowlisted; workspace-level endpoints in VS Code require Workspace Trust plus explicit user confirmation displaying the full hostname).
+- Local `ollama` never falls back to cloud providers by default. If local inference fails, AI review is marked `failed` while static findings are preserved with an explicit "AI review not executed" notice.
+- Crossing the local → cloud fallback boundary requires explicitly opting in via `AI_ALLOW_CLOUD_FALLBACK=true` (`allow_cloud_fallback=True`); whenever fallback occurs, the actual provider used is recorded in logs and output.
+
+### C/C++ Auto-Apply Disabled & Safe Fix Validation
+
+- Automatic fix application is disabled for **C/C++** in both CLI and the VS Code extension; C/C++ remediation is displayed as text guidance only.
+- Example/template fixes are marked non-applicable (display-only) and never expose whole-line replacement edits.
+- Retained applicable fixes must pass all four validation invariants before application: exact AST node span match (no whole-line overwrite), zero syntax errors on re-parse, verified elimination of the selected finding under the active rule configuration, and zero newly introduced findings.
+
 ## CLI
 
 Use the Python core directly for local scans or CI:
@@ -83,9 +114,9 @@ Use the Python core directly for local scans or CI:
 cd aegis-ai-core
 pip install -e .
 
-python -m src.scanner.cli C:\path\to\project --format json
-python -m src.scanner.cli C:\path\to\project --format html --output report.html
-python -m src.scanner.cli C:\path\to\project --format sarif --output results.sarif
+python -m src.scanner.cli <target-project> --format json
+python -m src.scanner.cli <target-project> --format html --output report.html
+python -m src.scanner.cli <target-project> --format sarif --output results.sarif
 ```
 
 ## Quality Signals
@@ -97,7 +128,7 @@ Latest reproducible real-project baseline:
 | DVWA | 2026-07-12 | PHP | 100.0% | 44.2% | 0.61 |
 | NodeGoat | 2026-07-12 | JavaScript | 100.0% | 85.7% | 0.92 |
 
-These clean-worktree reports record scanner/target revisions, dirty state, ground-truth SHA-256, runtime environment, scan duration, peak RSS, and auditable TP/FP/FN/TN details. Historical reports under `aegis-ai-core/scripts/reports/` are not comparable unless rerun with the same provenance contract. See [Detection Quality](docs/technical/DETECTION_QUALITY.md) for the evaluation workflow and regression process.
+These clean-worktree reports record scanner/target revisions, dirty state, ground-truth SHA-256, runtime environment, scan duration, peak RSS, and auditable TP/FP/FN/TN details. Historical reports under `aegis-ai-core/scripts/reports/` are not comparable unless rerun with the same provenance contract. See [Detection Quality](docs/technical/DETECTION_QUALITY.md) for the evaluation workflow and regression process, and [WP9 Taint v2 Evaluation](docs/technical/WP9_TAINT_V2_EVALUATION.md) for the Stage A experimental taint-engine comparison.
 
 ## Repository
 

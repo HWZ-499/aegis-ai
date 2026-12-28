@@ -181,6 +181,24 @@ jobs:
             --ignore=tests/test_nvd_api.py \
             --ignore=tests/test_rag_optimizer.py
 
+      - name: WP1-WP8 & WP-R regression gate
+        run: |
+          cd aegis-ai-core
+          python -m pytest \
+            tests/test_lsp_server.py \
+            tests/test_ai_provider.py \
+            tests/test_llm_gateway.py \
+            tests/test_incremental_scanner.py \
+            tests/test_git_changes.py \
+            tests/test_changes_scanner.py \
+            tests/test_wheel_dsl_rules.py \
+            tests/test_wp7_safe_fixes.py \
+            tests/test_wp8_multibyte_incremental.py \
+            tests/test_wp_r_rework.py \
+            tests/test_section10_docs_and_ci_gate.py \
+            -k "wp1 or wp2 or wp3 or wp4 or wp5 or wp6 or wp7 or wp8 or wpr or section10" \
+            -v
+
       - name: Upload coverage to Codecov
         if: always()
         uses: codecov/codecov-action@v4
