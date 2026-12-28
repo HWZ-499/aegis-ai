@@ -1,134 +1,67 @@
 # Aegis AI
 
-<p align="center">
-  <img src=".github/assets/aegis-product-hero.svg" alt="Aegis AI product overview" width="920">
-</p>
+Aegis is a static analysis tool for code review. The VS Code extension flags code for inspection. A separate command-line tool compares findings before and after a Python code change. Both checks can run locally without a language model.
 
-<p align="center">
-  <strong>Real-time security scanning for VS Code and Cursor, with AI-assisted fixes.</strong>
-</p>
+Aegis 是一个辅助代码评审的开源项目。VS Code 插件在编辑器里标出值得复查的代码。对于 Python 项目，命令行工具还能对比改动前后的检查结果，帮助评审人区分新增告警和已有告警。基础检查无需接入大模型。
 
-<p align="center">
-  <a href="https://marketplace.visualstudio.com/items?itemName=wen-zai.aegis-ai-security">Install the VS Code extension</a>
-  ·
-  <a href="docs/VERIFICATION_GUIDE.md">Verify locally</a>
-  ·
-  <a href="docs/technical/DETECTION_QUALITY.md">Detection quality</a>
-</p>
+[VS Code Marketplace](https://marketplace.visualstudio.com/items?itemName=wen-zai.aegis-ai-security) · [Extension guide](aegis-vscode/README.md) · [Python core](aegis-ai-core/README.md) · [Local verification](docs/VERIFICATION_GUIDE.md)
 
-<p align="center">
-  <a href="https://github.com/HWZ-499/aegis-ai/actions/workflows/security-scan.yml"><img alt="Security Scan" src="https://github.com/HWZ-499/aegis-ai/actions/workflows/security-scan.yml/badge.svg"></a>
-  <img alt="Python 3.10-3.12" src="https://img.shields.io/badge/Python-3.10--3.12-2563eb">
-  <img alt="Aegis Core 1.5.0" src="https://img.shields.io/badge/Core-1.5.0-7c3aed">
-  <img alt="VS Code 0.6.7" src="https://img.shields.io/badge/VS%20Code-0.6.7-16a34a">
-  <img alt="License MIT" src="https://img.shields.io/badge/License-MIT-111827">
-</p>
+## What changed in this review?
 
-## What It Does
+Suppose you add five lines of comments above a statement that triggered a warning. The warning moves from line 20 to line 25. Counting every unfamiliar line number as a new finding would give the reviewer the same work twice.
 
-Aegis AI catches common application security issues while you write code. It runs locally through an LSP backend, surfaces diagnostics inside the editor, and can generate framework-aware fix suggestions through DeepSeek, OpenAI, Ollama, or a custom compatible endpoint.
+The Python `aegis changes` command compares findings against a Git revision. It uses the rule and code context to match occurrences one at a time, so a line number change alone need not create a new finding.
 
-| Capability | Product behavior |
-|---|---|
-| Real-time IDE scanning | Diagnostics appear in VS Code / Cursor on save or command-triggered scans. |
-| AST + taint analysis | Tree-sitter parsing and source-to-sink reasoning reduce regex-only noise. |
-| AI-assisted remediation | Fix previews and remediation comments are available from editor actions. |
-| Suppression workflow | `.aegis-baseline.json` and `aegis-ignore` keep accepted risk separate from fixed code. |
-| CI-ready output | CLI supports JSON, HTML, Markdown, and SARIF report flows. |
+| Result | What to check |
+| --- | --- |
+| `new` | The current finding has no match in the base revision. Inspect the change and its context. |
+| `existing` | A matching finding was present before. Check whether the surrounding logic changed its impact. |
+| `no_longer_detected` | The previous finding has no current match. Verify the change before marking the issue as fixed. |
 
-## Coverage
+Matching can miss a heavily rewritten statement. This comparison currently covers a subset of Python checks. It runs separately from the editor scan. See the [comparison code](aegis-ai-core/src/scanner/changes_scanner.py) and [test cases](aegis-ai-core/tests/test_changes_scanner.py).
 
-| Language | Status |
-|---|---|
-| JavaScript / TypeScript | AST rules, taint-aware checks, IDE and CLI support |
-| Python | AST rules, framework-aware sources and sinks, IDE and CLI support |
-| PHP | Tree-sitter AST rules and taint-aware checks |
-| Java / Go | Core multi-language rule support |
-| C / C++ | Basic scan path support; automatic fix application is disabled (text remediation guidance only) |
+## Try it in VS Code
 
-Detected categories include SQL injection, NoSQL injection, XSS, command execution, path traversal, deserialization, SSRF, open redirect, hardcoded credentials, and buffer overflow patterns.
+1. Install Python 3.10–3.12 and the [Aegis extension](https://marketplace.visualstudio.com/items?itemName=wen-zai.aegis-ai-security).
+2. Open a file in a project you trust. Run `Aegis: Scan Current File` from the Command Palette.
+3. Open a diagnostic in the Problems panel. Read the flagged statement and its surrounding code before deciding whether to change it.
 
-## Install
+The extension bundles the Python backend. Initial setup may download dependencies. You can also run `Aegis: Scan Workspace` or enable `aegisAI.scanOnSave`.
 
-For normal use, install the extension from the Marketplace:
+This repository contains extension version **0.6.7** and core version **1.5.0**. The Marketplace build may differ from the source on `main`.
 
-1. Open VS Code or Cursor.
-2. Search for `Aegis AI Security Scanner`.
-3. Install `wen-zai.aegis-ai-security`.
-4. Open a supported file and run `Aegis: Scan Current File` or save the file.
+## Run the CLI from source
 
-The extension bundles the Python backend and creates its own managed runtime. Most users do not need to clone this repository.
-
-## Optional AI Fixes
-
-AI fixes are optional. Configure one provider when you want generated remediation suggestions:
-
-```powershell
-$env:AI_PROVIDER = "deepseek"
-$env:DEEPSEEK_API_KEY = "your_key"
-
-# or local Ollama
-$env:AI_PROVIDER = "ollama"
-$env:OLLAMA_BASE_URL = "http://localhost:11434/v1"
-$env:OLLAMA_MODEL = "qwen2.5-coder"
-```
-
-Code action requests are explicit user actions. Opening a file or viewing a diagnostic does not automatically send code to an AI provider.
-
-## Security Guarantees & Policies
-
-### Unified CLI Exit Codes & Status Model
-
-Every scan result carries an explicit `status` (`complete`, `partial`, `failed`, or `timeout`). Only `complete` scans update caches or count as clean; timeouts, parse failures, and Git failures never degrade silently to "0 findings" or "no changes".
-
-| Exit code | Meaning |
-|---:|---|
-| `0` | Scan completed (`status=complete`) with no findings (or `--no-fail-on-findings` set on a complete scan) |
-| `1` | Scan completed (`status=complete`) with one or more findings |
-| `2` | Scan incomplete or failed (`partial` / `failed` / `timeout`), regardless of any partial findings |
-
-### Untrusted Repository Policy
-
-Files inside a scanned repository (`.env`, `.gitattributes`, repository-local Git config, and custom rule files) are treated as untrusted inputs and cannot redirect network endpoints or trigger command execution:
-
-- Incremental change collection reads base blobs via `git ls-tree` + `git cat-file --batch` (without `--filters` or `--textconv`), reads working-tree files directly in Python without following symlinks, and invokes Git with `-c core.fsmonitor=false --no-optional-locks` so repository `.gitattributes` clean filters and fsmonitor hooks are never executed.
-- Workspace `.env` files cannot override AI provider destinations (`AI_PROVIDER`, `AI_BASE_URL`, `*_API_KEY`, etc.).
-
-### AI Data Egress Policy
-
-- AI endpoints and credentials are loaded strictly from user-level configuration, VS Code user-level settings, or environment variables already present when Aegis starts. Workspace `.env` and workspace-level settings cannot override `provider`, `base_url`, or `api_key` (non-sensitive workspace options are allowlisted; workspace-level endpoints in VS Code require Workspace Trust plus explicit user confirmation displaying the full hostname).
-- Local `ollama` never falls back to cloud providers by default. If local inference fails, AI review is marked `failed` while static findings are preserved with an explicit "AI review not executed" notice.
-- Crossing the local → cloud fallback boundary requires explicitly opting in via `AI_ALLOW_CLOUD_FALLBACK=true` (`allow_cloud_fallback=True`); whenever fallback occurs, the actual provider used is recorded in logs and output.
-
-### C/C++ Auto-Apply Disabled & Safe Fix Validation
-
-- Automatic fix application is disabled for **C/C++** in both CLI and the VS Code extension; C/C++ remediation is displayed as text guidance only.
-- Example/template fixes are marked non-applicable (display-only) and never expose whole-line replacement edits.
-- Retained applicable fixes must pass all four validation invariants before application: exact AST node span match (no whole-line overwrite), zero syntax errors on re-parse, verified elimination of the selected finding under the active rule configuration, and zero newly introduced findings.
-
-## CLI
-
-Use the Python core directly for local scans or CI:
+From the repository root, use a Python virtual environment (`>=3.10,<3.13`). These commands install the core, run a regular scan on its source directory, then compare the working tree of this repository with `HEAD`.
 
 ```powershell
 cd aegis-ai-core
-pip install -e .
-
-python -m src.scanner.cli <target-project> --format json
-python -m src.scanner.cli <target-project> --format html --output report.html
-python -m src.scanner.cli <target-project> --format sarif --output results.sarif
+python -m pip install -e .
+python -m src.scanner.cli src --format json
+aegis changes --repo .. --base HEAD
 ```
 
-## Quality Signals
+The regular scan also supports HTML, Markdown and SARIF reports. For `aegis changes`, read the JSON `status` before interpreting the counts. `no_changes` and `out_of_scope` describe the input. A `partial` or `failed` comparison exits with code 2. A completed comparison can return 0 even when it reports new findings.
 
-Latest reproducible real-project baseline:
+## Coverage and limitations
 
-| Target | Snapshot | Language | Recall | Precision | F1 |
-|---|---|---:|---:|---:|---:|
-| DVWA | 2026-07-12 | PHP | 100.0% | 44.2% | 0.61 |
-| NodeGoat | 2026-07-12 | JavaScript | 100.0% | 85.7% | 0.92 |
+| Language | Available checks |
+| --- | --- |
+| Python, JavaScript, TypeScript, PHP | Syntax tree rules and selected data-flow checks. Coverage varies by language and framework. |
+| Java, Go | A smaller set of language-specific rules. |
+| C, C++ | Limited checks. Automatic application of fixes is disabled. |
 
-These clean-worktree reports record scanner/target revisions, dirty state, ground-truth SHA-256, runtime environment, scan duration, peak RSS, and auditable TP/FP/FN/TN details. Historical reports under `aegis-ai-core/scripts/reports/` are not comparable unless rerun with the same provenance contract. See [Detection Quality](docs/technical/DETECTION_QUALITY.md) for the evaluation workflow and regression process, and [WP9 Taint v2 Evaluation](docs/technical/WP9_TAINT_V2_EVALUATION.md) for the Stage A experimental taint-engine comparison.
+Static checks can miss issues and flag harmless code. Reviewers still need to check requirements, callers and tests. A baseline (`.aegis-baseline.json`) or an `aegis-ignore` comment suppresses a finding. Suppression is not a fix.
+
+### Optional AI suggestions
+
+The extension can request suggestions from DeepSeek (`deepseek`), OpenAI (`openai`), Ollama (`ollama`) or a compatible endpoint (`custom`). A request may send source code and context to the configured provider. Check the destination, fallback settings and your project's data policy before enabling this feature. Review and test suggested edits.
+
+See the [extension guide](aegis-vscode/README.md) for provider settings, including `DEEPSEEK_API_KEY`, `OPENAI_API_KEY` and `OLLAMA_BASE_URL`.
+
+### Evaluation
+
+The [detection quality notes](docs/technical/DETECTION_QUALITY.md) describe the evaluation datasets and methodology. Results on specific DVWA and NodeGoat revisions apply to those examples and their labels. They do not establish accuracy on a different codebase. The [experimental data-flow comparison](docs/technical/WP9_TAINT_V2_EVALUATION.md) documents a separate experiment.
 
 ## Repository
 
@@ -143,12 +76,14 @@ These clean-worktree reports record scanner/target revisions, dirty state, groun
 
 ```powershell
 cd aegis-ai-core
+python -m pip install -e ".[dev]"
 python -m pytest tests/
 ruff check src tests
 ruff format --check src tests
 python scripts/typecheck_gate.py --group ci
 
 cd ..\aegis-vscode
+npm ci
 npm run check
 ```
 
@@ -163,4 +98,4 @@ Rule behavior changes should include focused true-positive or false-positive fix
 
 ## License
 
-MIT
+[MIT](LICENSE)
