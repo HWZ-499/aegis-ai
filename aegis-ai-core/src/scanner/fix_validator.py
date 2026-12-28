@@ -214,11 +214,22 @@ def _finding_line_span(finding: dict[str, Any]) -> tuple[int, int]:
     return start_line, end_line
 
 
-def _finding_char_span(finding: dict[str, Any]) -> tuple[int | None, int | None]:
+def _finding_char_span(
+    finding: dict[str, Any],
+    source_lines: list[str] | None = None,
+) -> tuple[int | None, int | None]:
     sc = finding.get("start_character")
     ec = finding.get("end_character")
     start_c = int(sc) if isinstance(sc, int) and not isinstance(sc, bool) and sc >= 0 else None
-    end_c = int(ec) if isinstance(ec, int) and not isinstance(ec, bool) and ec >= 0 and ec < 999 else None
+    end_c = int(ec) if isinstance(ec, int) and not isinstance(ec, bool) and ec >= 0 else None
+    if start_c == 0 and end_c == 999:
+        # 0..999 is the whole-line sentinel only when the line itself is shorter than 999 UTF-16 units.
+        _, end_line = _finding_line_span(finding)
+        if source_lines is None or not (1 <= end_line <= len(source_lines)):
+            return None, None
+        line_utf16_len = len(source_lines[end_line - 1].encode("utf-16-le")) // 2
+        if line_utf16_len < 999:
+            return None, None
     return start_c, end_c
 
 
@@ -243,15 +254,19 @@ def _ranges_overlap(
     return True
 
 
-def _finding_matches_selected_location(candidate: dict[str, Any], target_finding: dict[str, Any]) -> bool:
+def _finding_matches_selected_location(
+    candidate: dict[str, Any],
+    target_finding: dict[str, Any],
+    source_lines: list[str] | None = None,
+) -> bool:
     if not _finding_matches_target_kind(candidate, target_finding):
         return False
     cand_s_line, cand_e_line = _finding_line_span(candidate)
     targ_s_line, targ_e_line = _finding_line_span(target_finding)
     if cand_e_line < targ_s_line or cand_s_line > targ_e_line:
         return False
-    cand_sc, cand_ec = _finding_char_span(candidate)
-    targ_sc, targ_ec = _finding_char_span(target_finding)
+    cand_sc, cand_ec = _finding_char_span(candidate, source_lines)
+    targ_sc, targ_ec = _finding_char_span(target_finding, source_lines)
     if cand_sc is not None and cand_ec is not None and targ_sc is not None and targ_ec is not None:
         if cand_e_line == targ_s_line and cand_ec <= targ_sc:
             return False
@@ -321,9 +336,10 @@ def validate_applicable_fix(
             rejection_reason="Fix rejected: unsupported language for AST verification.",
         )
 
+    before_lines = split_source_lines(source, normalize_cr=(lang == "python"))
     # Verify the proposed edit range actually overlaps the selected finding.
     target_s_line, target_e_line = _finding_line_span(finding)
-    target_sc, target_ec = _finding_char_span(finding)
+    target_sc, target_ec = _finding_char_span(finding, before_lines)
     if target_s_line > 0 and not _ranges_overlap(
         target_s_line,
         target_sc,
@@ -397,7 +413,9 @@ def validate_applicable_fix(
         )
 
     # WP-R (3a): Reject if the target finding cannot be reproduced in before_findings at its location.
-    matched_before_targets = [f for f in before_findings if _finding_matches_selected_location(f, finding)]
+    matched_before_targets = [
+        f for f in before_findings if _finding_matches_selected_location(f, finding, before_lines)
+    ]
     if not matched_before_targets:
         return FixValidationResult(
             applicable=False,
@@ -405,6 +423,7 @@ def validate_applicable_fix(
         )
 
     # WP-R (3b): Location-aware matching accounting for edit line delta (never rely on file-wide counts).
+    after_lines = split_source_lines(updated_source, normalize_cr=(lang == "python"))
     old_newline_count = end_line - start_line
     new_newline_count = len(_NEWLINE_RE.findall(replacement_code))
     line_delta = new_newline_count - old_newline_count
@@ -420,7 +439,7 @@ def validate_applicable_fix(
     expected_outside: Counter[tuple[tuple[str, str], int]] = Counter()
     for item in before_findings:
         s_line, e_line = _finding_line_span(item)
-        sc, ec = _finding_char_span(item)
+        sc, ec = _finding_char_span(item, before_lines)
         if _ranges_overlap(s_line, sc, e_line, ec, start_line, start_character, end_line, end_character):
             before_inside.append(item)
         else:
@@ -435,7 +454,7 @@ def validate_applicable_fix(
     actual_outside: Counter[tuple[tuple[str, str], int]] = Counter()
     for item in after_findings:
         s_line, e_line = _finding_line_span(item)
-        sc, ec = _finding_char_span(item)
+        sc, ec = _finding_char_span(item, after_lines)
         if _ranges_overlap(s_line, sc, e_line, ec, start_line, start_character, post_edit_end_line, post_edit_end_char):
             after_inside.append(item)
         else:
@@ -449,8 +468,19 @@ def validate_applicable_fix(
         )
 
     # Invariant 4a: No new finding may appear outside the edited span at any line (after accounting for line_delta).
+    # Note: because rule/context deduplication suppresses additional hits of the same (type, rule_id) on the same
+    # physical line, fixing a finding inside an edited span on line L can unmask an untouched pre-existing sibling
+    # occurrence of that exact same (type, rule_id) strictly outside the edited span on line L.
+    same_line_unmask_budget: Counter[tuple[tuple[str, str], int]] = Counter()
+    if line_delta == 0:
+        for item in before_inside:
+            b_start, b_end = _finding_line_span(item)
+            if b_start == b_end and b_start in {start_line, end_line}:
+                same_line_unmask_budget[(_normalize_finding_key(item), b_start)] += 1
+
     for (key, line_no), count in actual_outside.items():
-        if count > expected_outside.get((key, line_no), 0):
+        allowed_count = expected_outside.get((key, line_no), 0) + same_line_unmask_budget.get((key, line_no), 0)
+        if count > allowed_count:
             return FixValidationResult(
                 applicable=False,
                 rejection_reason=f"Fix rejected: replacement introduced a new finding ({key[0] or key[1]}) at line {line_no}.",

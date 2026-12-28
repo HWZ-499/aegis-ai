@@ -430,3 +430,42 @@ def test_wpr_fix_validator_preserves_crlf_newline_widths_for_python_edits() -> N
     )
     assert res.applicable is True, f"Valid CRLF fix rejected: {res.rejection_reason}"
     assert res.updated_source == "import os\r\nprint(input())\r\n"
+
+
+def test_wpr_fix_validator_preserves_columns_beyond_998_on_long_line() -> None:
+    """PR #18 Codex: genuine AST columns >= 999 on long/minified lines must not be discarded as sentinels."""
+    call1 = "eval(req.query.a)"
+    padding = " const pad = '" + ("x" * 1020) + "'; "
+    call2 = "eval(req.query.b)"
+    source = f"function h(req) {{ {call1};{padding}{call2}; }}\n"
+    col_start = source.index(call1)
+    col_end = col_start + len(call1)
+    assert source.index(call2) > 999
+
+    finding = {
+        "type": "RCE_COMMAND_EXEC",
+        "rule_id": "RCE_COMMAND_EXEC_JS_AST",
+        "severity": "Critical",
+        "line": 1,
+        "start_line": 1,
+        "start_character": col_start,
+        "end_line": 1,
+        "end_character": col_end,
+        "file": "minified.js",
+        "language": "javascript",
+    }
+    res = validate_applicable_fix(
+        source=source,
+        file_path="minified.js",
+        language="javascript",
+        finding=finding,
+        replacement_code="String(req.query.a)",
+        start_line=1,
+        start_character=col_start,
+        end_line=1,
+        end_character=col_end,
+    )
+    assert res.applicable is True, f"Valid fix on long line rejected: {res.rejection_reason}"
+    assert res.updated_source is not None
+    assert "String(req.query.a);" in res.updated_source
+    assert call2 in res.updated_source
