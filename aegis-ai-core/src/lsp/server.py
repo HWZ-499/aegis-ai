@@ -49,12 +49,23 @@ except ImportError:
 
 logger = logging.getLogger(__name__)
 
-# P1-1：扫描失败时向客户端发送 aegis/scanError 通知
+# P1-1 / WP1：扫描未完成（超时或异常）时向客户端发送通知
 NOTIFICATION_SCAN_ERROR = "aegis/scanError"
+NOTIFICATION_SCAN_INCOMPLETE = "aegis/scanIncomplete"
 
 
 class ScanError(Exception):
     """扫描过程发生异常时抛出，供 _validate_document 捕获并通知客户端。"""
+
+    reason: str = "error"
+    status: str = "failed"
+
+
+class ScanTimeoutError(ScanError):
+    """单文件扫描超过时限时抛出，禁止静默返回空诊断或写入缓存。"""
+
+    reason: str = "timeout"
+    status: str = "timeout"
 
 
 # ---------------------------------------------------------------------------
@@ -81,7 +92,7 @@ SEVERITY_MAP: dict[str, lsp.DiagnosticSeverity] = {
 # M2：didChange 防抖（秒）；同一 URI 仅保留最新一次待执行验证
 DEBOUNCE_SECONDS: float = 0.4
 
-# P1-3：单文件扫描超时（秒）；超时则记录警告并返回空结果
+# P1-3 / WP1：单文件扫描超时（秒）；超时则保留过期诊断、不写缓存并通知扩展
 SCAN_TIMEOUT_SECONDS: float = 30.0
 # P1-3：单文件大小上限（字节）；超过则跳过
 MAX_FILE_SIZE_BYTES: int = 2 * 1024 * 1024  # 2 MB
@@ -91,6 +102,8 @@ _workspace_scan_lock: threading.Lock = threading.Lock()
 
 # O3: 每个 URI 的 findings 缓存，用于 aegis/getTaintPath 等后续查询
 _findings_cache: dict[str, list[dict]] = {}
+# WP1: 每个 URI 上一次完整扫描发布的 diagnostics，供超时/失败时保留并标记 stale
+_published_diagnostics_cache: dict[str, list[lsp.Diagnostic]] = {}
 
 # O5: 增量分析器实例和依赖追踪器实例
 _incremental_analyzer = IncrementalAnalyzer()
@@ -1464,6 +1477,74 @@ def _debounced_validate(server: LanguageServer, uri: str) -> None:
     _validate_document(server, uri, source)
 
 
+def _mark_diagnostics_stale(
+    diagnostics: list[lsp.Diagnostic],
+    *,
+    reason: str,
+) -> list[lsp.Diagnostic]:
+    """Return shallow-cloned diagnostics annotated as stale without mutating cached entries."""
+    stale_prefix = "[Stale / 扫描未完成] "
+    marked: list[lsp.Diagnostic] = []
+    for diag in diagnostics:
+        message = diag.message if diag.message.startswith(stale_prefix) else f"{stale_prefix}{diag.message}"
+        data: dict[str, Any] = dict(diag.data) if isinstance(diag.data, dict) else {}
+        data["stale"] = True
+        data["staleReason"] = reason
+        marked.append(
+            lsp.Diagnostic(
+                range=diag.range,
+                message=message,
+                severity=diag.severity,
+                code=diag.code,
+                code_description=diag.code_description,
+                source=diag.source,
+                tags=diag.tags,
+                related_information=diag.related_information,
+                data=data,
+            )
+        )
+    return marked
+
+
+def _notify_incomplete_scan(
+    server: LanguageServer,
+    uri: str,
+    *,
+    status: str,
+    reason: str,
+    message: str,
+) -> None:
+    """Handle timeout/error without clearing prior diagnostics or polluting caches."""
+    previous_diags = _published_diagnostics_cache.get(uri)
+    has_previous = bool(previous_diags)
+    if previous_diags:
+        stale_diags = _mark_diagnostics_stale(previous_diags, reason=reason)
+        server.text_document_publish_diagnostics(lsp.PublishDiagnosticsParams(uri=uri, diagnostics=stale_diags))
+
+    payload = {
+        "uri": uri,
+        "status": status,
+        "reason": reason,
+        "message": message,
+        "stale": has_previous,
+    }
+    for notification in (NOTIFICATION_SCAN_INCOMPLETE, NOTIFICATION_SCAN_ERROR):
+        try:
+            server.protocol.notify(notification, payload)
+        except RuntimeError as send_err:
+            logger.debug("Failed to send %s notification: %s", notification, send_err)
+
+    try:
+        server.window_show_message(
+            lsp.ShowMessageParams(
+                type=lsp.MessageType.Warning,
+                message=f"Aegis：扫描未完成（{reason}）：{message}",
+            )
+        )
+    except RuntimeError as show_err:
+        logger.debug("Failed to send window/showMessage for incomplete scan: %s", show_err)
+
+
 def _validate_document(server: LanguageServer, uri: str, source: str) -> None:
     """
     内部：扫描文档并发布 Diagnostics。
@@ -1525,24 +1606,28 @@ def _validate_document(server: LanguageServer, uri: str, source: str) -> None:
         logger.debug("Resolving rules_dirs: %s", e)
 
     def _run_scan_with_timeout(scan_source: str) -> list[dict]:
-        # P1-3：单次扫描超时，避免巨型或复杂文件拖死
+        # P1-3 / WP1：单次扫描超时，禁止阻塞等待超时线程或返回空结果冒充“无问题”
+        executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+        future = executor.submit(
+            scan_document,
+            scan_source,
+            file_path,
+            extra_rule_dirs,
+            rules_allowed_root,
+        )
         try:
-            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
-                future = executor.submit(
-                    scan_document,
-                    scan_source,
-                    file_path,
-                    extra_rule_dirs,
-                    rules_allowed_root,
-                )
-                return cast(list[dict], future.result(timeout=SCAN_TIMEOUT_SECONDS))
-        except concurrent.futures.TimeoutError:
+            return cast(list[dict], future.result(timeout=SCAN_TIMEOUT_SECONDS))
+        except concurrent.futures.TimeoutError as exc:
+            future.cancel()
+            executor.shutdown(wait=False, cancel_futures=True)
             logger.warning(
-                "Scan timed out after %.0fs for %s",
+                "Scan timed out after %.2fs for %s",
                 SCAN_TIMEOUT_SECONDS,
                 file_path,
             )
-            return []
+            raise ScanTimeoutError(f"Scan timed out after {SCAN_TIMEOUT_SECONDS:.2f}s for {file_path}") from exc
+        finally:
+            executor.shutdown(wait=False)
 
     def _rescan_affected_file(affected_file_path: str) -> None:
         """Rescan an importer affected by an export signature change."""
@@ -1585,6 +1670,16 @@ def _validate_document(server: LanguageServer, uri: str, source: str) -> None:
             logger.debug("Incremental: scanning changed functions for %s: %s", file_path, changed_funcs)
             try:
                 partial_findings = _run_scan_with_timeout(partial_source)
+            except ScanTimeoutError as e:
+                logger.warning("Partial incremental scan timed out for %s: %s", file_path, e)
+                _notify_incomplete_scan(
+                    server,
+                    uri,
+                    status=e.status,
+                    reason=e.reason,
+                    message=str(e),
+                )
+                return
             except ScanError as e:
                 logger.debug("Partial incremental scan failed for %s, falling back to full scan: %s", file_path, e)
             else:
@@ -1609,16 +1704,25 @@ def _validate_document(server: LanguageServer, uri: str, source: str) -> None:
         try:
             findings = _run_scan_with_timeout(source)
             _scan_performed = True
+        except ScanTimeoutError as e:
+            logger.warning("Scan timed out for %s: %s", file_path, e)
+            _notify_incomplete_scan(
+                server,
+                uri,
+                status=e.status,
+                reason=e.reason,
+                message=str(e),
+            )
+            return
         except ScanError as e:
             logger.warning("Scan error for %s: %s", file_path, e)
-            try:
-                server.protocol.notify(
-                    NOTIFICATION_SCAN_ERROR,
-                    {"uri": uri, "message": str(e)},
-                )
-            except RuntimeError as send_err:
-                logger.debug("Failed to send scanError notification: %s", send_err)
-            server.text_document_publish_diagnostics(lsp.PublishDiagnosticsParams(uri=uri, diagnostics=[]))
+            _notify_incomplete_scan(
+                server,
+                uri,
+                status=e.status,
+                reason=e.reason,
+                message=str(e),
+            )
             return
 
     if _scan_performed:
@@ -1694,8 +1798,9 @@ def _validate_document(server: LanguageServer, uri: str, source: str) -> None:
     diagnostics = [finding_to_diagnostic(f, uri, source_code=source, file_path=file_path) for f in findings]
     issue_count = len(diagnostics)
 
-    # O3: 缓存 findings 用于后续 aegis/getTaintPath 查询
+    # O3 / WP1: 仅在扫描完整完成后更新 findings 与 diagnostics 缓存
     _findings_cache[uri] = findings
+    _published_diagnostics_cache[uri] = diagnostics
 
     logger.info(
         "Published %d diagnostics for %s (%s)",
@@ -1705,9 +1810,9 @@ def _validate_document(server: LanguageServer, uri: str, source: str) -> None:
     )
     server.text_document_publish_diagnostics(lsp.PublishDiagnosticsParams(uri=uri, diagnostics=diagnostics))
 
-    # ── 通知前端：扫描结束（含问题数量，驱动 Status Bar 更新）─────────────
+    # ── 通知前端：扫描结束（含状态与问题数量，驱动 Status Bar 更新）─────────────
     try:
-        server.protocol.notify("aegis/scanEnd", {"uri": uri, "issueCount": issue_count})
+        server.protocol.notify("aegis/scanEnd", {"uri": uri, "issueCount": issue_count, "status": "complete"})
     except RuntimeError as e:
         logger.debug("Failed to send scanEnd notification: %s", e)
 

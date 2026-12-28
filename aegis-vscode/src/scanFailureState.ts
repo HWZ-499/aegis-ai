@@ -1,14 +1,28 @@
 /**
- * Per-document scan failure state for the extension UI.
+ * Per-document scan failure / incomplete-scan state for the extension UI.
  *
- * The LSP clears diagnostics when a scan fails so stale findings do not remain
- * visible. Keep the failure separate from diagnostics; otherwise the normal
- * diagnostics refresh would incorrectly render the failed file as safe.
+ * When a scan times out or errors, the LSP preserves prior diagnostics marked as
+ * stale rather than clearing them, and notifies the client that the scan did not
+ * complete. Keep the incomplete state separate from diagnostics so the status bar
+ * never misreports the file as "Safe" / "0 issues".
  */
+
+export type IncompleteScanStatus = "timeout" | "failed" | "partial";
+export type IncompleteScanReason = "timeout" | "error" | string;
 
 export interface ScanFailure {
   uri?: string;
   message?: string;
+  status?: IncompleteScanStatus;
+  reason?: IncompleteScanReason;
+  stale?: boolean;
+}
+
+export interface ScanFailureDetail {
+  message: string;
+  status?: IncompleteScanStatus;
+  reason?: IncompleteScanReason;
+  stale?: boolean;
 }
 
 const DEFAULT_SCAN_FAILURE_MESSAGE = "The scanner failed before producing diagnostics.";
@@ -22,16 +36,35 @@ export function scanFailureViewMessage(message?: string): string {
   return `Last scan failed: ${normalizeScanFailureMessage(message)} Open the Aegis output for details.`;
 }
 
+export function statusBarTextForIncompleteScan(_reason?: IncompleteScanReason): string {
+  return "$(warning) Aegis：扫描未完成";
+}
+
+export function statusBarTooltipForIncompleteScan(
+  message?: string,
+  reason?: IncompleteScanReason,
+): string {
+  const normalized = normalizeScanFailureMessage(message);
+  const reasonTag = reason ? ` (${reason})` : "";
+  return `Aegis：扫描未完成${reasonTag}：${normalized}\n\nClick to open Aegis logs.`;
+}
+
 export class ScanFailureState {
-  private readonly failuresByUri = new Map<string, string>();
-  private genericFailure: string | undefined;
+  private readonly failuresByUri = new Map<string, ScanFailureDetail>();
+  private genericFailure: ScanFailureDetail | undefined;
 
   record(failure: ScanFailure): string {
     const message = normalizeScanFailureMessage(failure.message);
+    const detail: ScanFailureDetail = {
+      message,
+      status: failure.status,
+      reason: failure.reason,
+      stale: failure.stale,
+    };
     if (failure.uri) {
-      this.failuresByUri.set(failure.uri, message);
+      this.failuresByUri.set(failure.uri, detail);
     } else {
-      this.genericFailure = message;
+      this.genericFailure = detail;
     }
     return message;
   }
@@ -43,10 +76,14 @@ export class ScanFailureState {
     }
   }
 
-  getForUri(uri?: string): string | undefined {
+  getDetailForUri(uri?: string): ScanFailureDetail | undefined {
     if (uri) {
       return this.failuresByUri.get(uri) ?? this.genericFailure;
     }
     return this.genericFailure;
+  }
+
+  getForUri(uri?: string): string | undefined {
+    return this.getDetailForUri(uri)?.message;
   }
 }

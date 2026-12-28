@@ -703,3 +703,204 @@ class TestBaselineCommand:
 
         assert "baseline_refresh_degraded" in caplog.text
         assert "RuntimeError" in caplog.text
+
+
+# ============================================================================
+# WP1: LSP 扫描超时 / 异常不得返回空诊断或污染缓存
+# ============================================================================
+
+
+class _FakeDocument:
+    def __init__(self, source: str, version: int = 1) -> None:
+        self.source = source
+        self.version = version
+
+
+class _FakeWorkspace:
+    def __init__(self, docs: dict[str, _FakeDocument]) -> None:
+        self._docs = docs
+
+    def get_text_document(self, uri: str) -> _FakeDocument:
+        if uri not in self._docs:
+            raise KeyError(uri)
+        return self._docs[uri]
+
+
+class _FakeProtocol:
+    def __init__(self) -> None:
+        self.notifications: list[tuple[str, dict]] = []
+
+    def notify(self, method: str, params: dict) -> None:
+        self.notifications.append((method, params))
+
+
+class _FakeLspServer:
+    def __init__(self, docs: dict[str, _FakeDocument]) -> None:
+        self.workspace = _FakeWorkspace(docs)
+        self.protocol = _FakeProtocol()
+        self.published: list[lsp.PublishDiagnosticsParams] = []
+        self.shown_messages: list[lsp.ShowMessageParams] = []
+
+    def text_document_publish_diagnostics(self, params: lsp.PublishDiagnosticsParams) -> None:
+        self.published.append(params)
+
+    def window_show_message(self, params: lsp.ShowMessageParams) -> None:
+        self.shown_messages.append(params)
+
+
+class TestLspScanTimeoutAndErrorHandling:
+    """WP1：超时或异常时保留过期诊断、不写缓存、发出未完成通知；正常扫描回归通过。"""
+
+    def test_wp1_timeout_preserves_stale_diagnostics_skips_cache_and_notifies(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import time
+
+        target = tmp_path / "vuln.py"
+        vuln_source = "import os\nuser_input = input()\nos.system(user_input)\n"
+        target.write_text(vuln_source, encoding="utf-8")
+        uri = target.as_uri()
+        file_path = uri_to_filepath(uri)
+
+        docs = {uri: _FakeDocument(vuln_source, version=1)}
+        server = _FakeLspServer(docs)
+
+        lsp_server._incremental_analyzer.invalidate(file_path)
+        lsp_server._findings_cache.pop(uri, None)
+        if hasattr(lsp_server, "_published_diagnostics_cache"):
+            lsp_server._published_diagnostics_cache.pop(uri, None)
+        monkeypatch.setattr(lsp_server._workspace_ctx, "_project_path", str(tmp_path))
+
+        # 1. Initial normal scan populates diagnostics and cache.
+        lsp_server._validate_document(server, uri, vuln_source)  # type: ignore[arg-type]
+        assert len(server.published) == 1
+        initial_diags = server.published[-1].diagnostics
+        assert len(initial_diags) > 0
+        cached_findings_before = list(lsp_server._findings_cache.get(uri, []))
+        cached_incremental_before = list(lsp_server._incremental_analyzer.get_cached_findings(file_path) or [])
+        assert len(cached_findings_before) > 0
+        assert len(cached_incremental_before) > 0
+
+        # 2. Next scan times out via sleeping fake analyzer + tiny timeout.
+        edited_source = vuln_source + "\n# edited line to trigger rescan\n"
+        docs[uri] = _FakeDocument(edited_source, version=2)
+        server.protocol.notifications.clear()
+        server.shown_messages.clear()
+
+        def slow_scan(*_args: object, **_kwargs: object) -> list[dict]:
+            time.sleep(0.5)
+            return []
+
+        monkeypatch.setattr(lsp_server, "SCAN_TIMEOUT_SECONDS", 0.05)
+        monkeypatch.setattr(lsp_server, "scan_document", slow_scan)
+
+        lsp_server._validate_document(server, uri, edited_source)  # type: ignore[arg-type]
+
+        # Cache must NOT be overwritten with empty results.
+        assert lsp_server._findings_cache.get(uri) == cached_findings_before
+        assert lsp_server._incremental_analyzer.get_cached_findings(file_path) == cached_incremental_before
+
+        # Diagnostics must NOT be cleared; previous diagnostics remain and are marked stale.
+        latest_diags = server.published[-1].diagnostics
+        assert len(latest_diags) == len(initial_diags)
+        assert all(
+            (isinstance(d.data, dict) and d.data.get("stale") is True) or "stale" in d.message.lower()
+            for d in latest_diags
+        )
+
+        # Must NOT emit a clean scanEnd; must emit an incomplete notification with reason="timeout".
+        scan_end_events = [p for m, p in server.protocol.notifications if m == "aegis/scanEnd"]
+        assert scan_end_events == []
+        incomplete_events = [
+            (m, p)
+            for m, p in server.protocol.notifications
+            if m in {"aegis/scanIncomplete", lsp_server.NOTIFICATION_SCAN_ERROR} and p.get("reason") == "timeout"
+        ]
+        assert incomplete_events, f"Expected timeout incomplete notification, got: {server.protocol.notifications}"
+
+    def test_wp1_scan_error_preserves_stale_diagnostics_skips_cache_and_notifies(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        target = tmp_path / "err.py"
+        vuln_source = "import os\nuser_input = input()\nos.system(user_input)\n"
+        target.write_text(vuln_source, encoding="utf-8")
+        uri = target.as_uri()
+        file_path = uri_to_filepath(uri)
+
+        docs = {uri: _FakeDocument(vuln_source, version=1)}
+        server = _FakeLspServer(docs)
+
+        lsp_server._incremental_analyzer.invalidate(file_path)
+        lsp_server._findings_cache.pop(uri, None)
+        if hasattr(lsp_server, "_published_diagnostics_cache"):
+            lsp_server._published_diagnostics_cache.pop(uri, None)
+        monkeypatch.setattr(lsp_server._workspace_ctx, "_project_path", str(tmp_path))
+
+        # 1. Normal scan populates cache and diagnostics.
+        lsp_server._validate_document(server, uri, vuln_source)  # type: ignore[arg-type]
+        initial_diags = server.published[-1].diagnostics
+        assert len(initial_diags) > 0
+        cached_before = list(lsp_server._findings_cache.get(uri, []))
+
+        # 2. Subsequent scan fails with ScanError.
+        edited_source = vuln_source + "\n# trigger error\n"
+        docs[uri] = _FakeDocument(edited_source, version=2)
+        server.protocol.notifications.clear()
+
+        def failing_scan(*_args: object, **_kwargs: object) -> list[dict]:
+            raise lsp_server.ScanError("parser exploded")
+
+        monkeypatch.setattr(lsp_server, "scan_document", failing_scan)
+
+        lsp_server._validate_document(server, uri, edited_source)  # type: ignore[arg-type]
+
+        assert lsp_server._findings_cache.get(uri) == cached_before
+        latest_diags = server.published[-1].diagnostics
+        assert len(latest_diags) == len(initial_diags)
+        assert all(
+            (isinstance(d.data, dict) and d.data.get("stale") is True) or "stale" in d.message.lower()
+            for d in latest_diags
+        )
+        incomplete_events = [
+            (m, p)
+            for m, p in server.protocol.notifications
+            if m in {"aegis/scanIncomplete", lsp_server.NOTIFICATION_SCAN_ERROR} and p.get("reason") == "error"
+        ]
+        assert incomplete_events, f"Expected error incomplete notification, got: {server.protocol.notifications}"
+
+    def test_wp1_normal_scan_regression_updates_diagnostics_and_cache(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        target = tmp_path / "clean_regression.py"
+        vuln_source = "import os\nuser_input = input()\nos.system(user_input)\n"
+        safe_source = "x = 1 + 2\nprint(x)\n"
+        target.write_text(vuln_source, encoding="utf-8")
+        uri = target.as_uri()
+        file_path = uri_to_filepath(uri)
+
+        docs = {uri: _FakeDocument(vuln_source, version=1)}
+        server = _FakeLspServer(docs)
+
+        lsp_server._incremental_analyzer.invalidate(file_path)
+        lsp_server._findings_cache.pop(uri, None)
+        if hasattr(lsp_server, "_published_diagnostics_cache"):
+            lsp_server._published_diagnostics_cache.pop(uri, None)
+        monkeypatch.setattr(lsp_server._workspace_ctx, "_project_path", str(tmp_path))
+
+        # 1. Vulnerable file produces findings and updates cache.
+        lsp_server._validate_document(server, uri, vuln_source)  # type: ignore[arg-type]
+        assert len(server.published[-1].diagnostics) > 0
+        assert len(lsp_server._findings_cache.get(uri, [])) > 0
+
+        # 2. Fixing file and completing scan normally clears diagnostics and updates cache.
+        docs[uri] = _FakeDocument(safe_source, version=2)
+        server.protocol.notifications.clear()
+        lsp_server._validate_document(server, uri, safe_source)  # type: ignore[arg-type]
+
+        assert server.published[-1].diagnostics == []
+        assert lsp_server._findings_cache.get(uri) == []
+        assert lsp_server._incremental_analyzer.get_cached_findings(file_path) == []
+        scan_end_events = [p for m, p in server.protocol.notifications if m == "aegis/scanEnd"]
+        assert len(scan_end_events) == 1
+        assert scan_end_events[0]["issueCount"] == 0
+        assert scan_end_events[0].get("status") == "complete"
