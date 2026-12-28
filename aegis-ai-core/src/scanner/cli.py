@@ -154,12 +154,12 @@ def main(argv: list[str] | None = None):
     # 验证项目路径
     project_path = Path(args.project_path).resolve()
     if not project_path.exists():
-        print(f"❌ 错误: 项目路径不存在: {project_path}")
-        sys.exit(1)
+        print(f"Error: project path does not exist: {project_path}", file=sys.stderr)
+        sys.exit(2)
 
     if not project_path.is_dir():
-        print(f"❌ 错误: 项目路径不是目录: {project_path}")
-        sys.exit(1)
+        print(f"Error: project path is not a directory: {project_path}", file=sys.stderr)
+        sys.exit(2)
 
     try:
         # 选择扫描模式
@@ -454,7 +454,8 @@ def main(argv: list[str] | None = None):
             print(f"扫描文件数: {stats['scanned_files']}")
             print(f"有问题文件数: {stats['files_with_issues']}")
             print(f"总问题数: {stats['total_issues']}")
-            print(f"扫描状态: {'Partial' if stats.get('partial') else 'Complete'}")
+            status_label = str(stats.get("status") or ("partial" if stats.get("partial") else "complete"))
+            print(f"扫描状态: {status_label}")
             print(f"扫描错误数: {stats.get('error_count', 0)}")
             scan_time = stats.get("scan_time_seconds", stats.get("scan_time", 0))
             print(f"扫描耗时: {scan_time:.2f} 秒")
@@ -475,8 +476,15 @@ def main(argv: list[str] | None = None):
                         emoji = {"Critical": "🔴", "High": "🟠", "Medium": "🟡", "Low": "🟢"}.get(severity, "⚪")
                         print(f"  {emoji} {severity}: {count}")
 
-        # 扫描错误表示结果不完整；--no-fail-on-findings 只影响 finding，不隐藏扫描失败。
-        if stats.get("error_count", 0) > 0:
+        # 扫描未完成或失败；--no-fail-on-findings 只影响 finding，不隐藏扫描失败。
+        scan_status = stats.get("status")
+        if scan_status in {"failed", "timeout"}:
+            err_code = stats.get("error") or scan_status
+            err_message = stats.get("error_message") or "Scan failed before completing."
+            print(f"Error: scan failed ({err_code}): {err_message}", file=sys.stderr)
+            sys.exit(2)
+
+        if scan_status == "partial" or stats.get("error_count", 0) > 0:
             sys.exit(2)
 
         # 根据问题数量设置退出码（--no-fail-on-findings 时 findings 不导致失败）
@@ -487,15 +495,13 @@ def main(argv: list[str] | None = None):
         sys.exit(0)  # 无问题，返回零退出码
 
     except KeyboardInterrupt:
-        print("\n\n⚠️ 扫描被用户中断")
+        print("\n\n⚠️ 扫描被用户中断", file=sys.stderr)
         sys.exit(130)
     except Exception as e:  # Intentional: top-level catch-all
-        print(f"\n❌ 错误: {e}")
+        print(f"Error: scan failed: {type(e).__name__}", file=sys.stderr)
         if args.verbose:
-            import traceback
-
-            traceback.print_exc()
-        sys.exit(1)
+            print(f"Detail: {e}", file=sys.stderr)
+        sys.exit(2)
 
 
 if __name__ == "__main__":
