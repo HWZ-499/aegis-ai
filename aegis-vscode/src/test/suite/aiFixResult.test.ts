@@ -1,6 +1,6 @@
 import * as assert from "assert";
 
-import { getGenerateFixFailure } from "../../aiFixResult";
+import { getGenerateFixFailure, isGenerateFixSuccess } from "../../aiFixResult";
 
 suite("aiFixResult", () => {
   test("maps provider_not_configured to actionable warning", () => {
@@ -61,5 +61,56 @@ suite("aiFixResult", () => {
       message: "Aegis: AI reviewed this finding but did not return a safe replacement.",
       actions: [],
     });
+  });
+
+  test("rejects C/C++ disabled and AST-rejected fixes from auto-apply", () => {
+    const cppDisabled = getGenerateFixFailure({
+      error_code: "cpp_apply_disabled",
+      error_message: "C/C++ automatic fix application is disabled.",
+      applicable: false,
+    });
+    assert.strictEqual(cppDisabled?.level, "info");
+    assert.deepStrictEqual(cppDisabled?.actions, []);
+
+    const notApplicable = isGenerateFixSuccess({
+      uri: "file:///demo.py",
+      rule_id: "SQL_INJECTION",
+      fixed_code: "cursor.execute(sql, (uid,))",
+      confidence: 0.9,
+      fix_suggestion: "Use parameters",
+      start_line: 3,
+      end_line: 3,
+      requires_review: false,
+      applicable: false,
+    });
+    assert.strictEqual(notApplicable, false);
+
+    const wholeLineOnly = isGenerateFixSuccess({
+      uri: "file:///demo.py",
+      rule_id: "SQL_INJECTION",
+      fixed_code: "cursor.execute(sql, (uid,))",
+      confidence: 0.9,
+      fix_suggestion: "Use parameters",
+      start_line: 3,
+      end_line: 3,
+      requires_review: false,
+      applicable: true,
+    });
+    assert.strictEqual(wholeLineOnly, false);
+
+    const astBounded = isGenerateFixSuccess({
+      uri: "file:///demo.py",
+      rule_id: "SQL_INJECTION",
+      fixed_code: "cursor.execute(sql, (uid,))",
+      confidence: 0.9,
+      fix_suggestion: "Use parameters",
+      start_line: 3,
+      start_character: 16,
+      end_line: 3,
+      end_character: 52,
+      requires_review: false,
+      applicable: true,
+    });
+    assert.strictEqual(astBounded, true);
   });
 });

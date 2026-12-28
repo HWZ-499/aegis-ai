@@ -33,6 +33,8 @@ from ..analysis.incremental_analyzer import IncrementalAnalyzer
 from ..analysis.languages import EXTENSION_LANGUAGE_MAP as SHARED_EXTENSION_LANGUAGE_MAP
 from ..core.file_metadata import get_file_size
 from ..scanner.baseline import Baseline, BaselineLoadError
+from ..scanner.fix_validator import validate_applicable_fix
+from ..scanner.local_fix import is_cpp_context
 from ..scanner.project_scanner import ProjectScanner
 from ..scanner.rag_enhancer import BUILTIN_REMEDIATION
 from ..scanner.smart_remediation import generate_smart_remediation
@@ -446,19 +448,18 @@ def _replacement_range_for_diagnostic(diag: lsp.Diagnostic, doc_lines: list[str]
 
 
 def _build_action_guidance(has_example_fix: bool) -> str:
-    """统一 hover/tree 说明，明确哪些动作会改代码，哪些只是建议或抑制。"""
+    """统一 hover/tree 说明，明确示例修复仅展示不可一键应用、C/C++ 仅文本建议。"""
     example_line = (
-        "应用示例修复代码: 会替换代码并触发复扫。"
+        "示例修复代码: 仅作文本展示参考，不提供一键替换。"
         if has_example_fix
-        else "应用示例修复代码: 当前规则没有安全替换模板，灯泡中不会显示此操作。"
+        else "示例修复代码: 当前规则无额外示例代码，请参考修复建议。"
     )
     return "\n".join(
         [
             "Aegis 可用操作:",
-            "- 应用 AI 精准修复: 会替换代码并触发复扫（需要已配置 AI）。",
+            "- 应用 AI 精准修复: 仅在通过 AST 范围与复扫校验后可替换（C/C++ 已禁用一键应用）。",
             f"- {example_line}",
             "- 插入修复建议注释: 只会插入建议，不会修复代码。",
-            "- 插入 AI 修复建议: 只会插入建议，不会修复代码（需要已配置 AI）。",
             "- Ignore / Add to baseline: 接受并隐藏当前问题，不是修复代码。",
         ]
     )
@@ -1030,7 +1031,6 @@ def create_server() -> LanguageServer:
             if isinstance(rule_id, lsp.CodeDescription):
                 rule_id = ""
             rule_id = str(rule_id).strip() or "UNKNOWN"
-            remediation = _get_remediation_for_rule(rule_id)
             insert_line = diag.range.start.line
             insert_pos = lsp.Position(line=insert_line, character=0)
 
@@ -1130,74 +1130,32 @@ def create_server() -> LanguageServer:
                 )
             )
 
-            # M1 4.4：若有 suggested_code，提供「应用示例代码」Quick Fix
-            example_code = ""
-            try:
-                if doc_source_for_actions:
-                    smart_example = generate_smart_remediation(
-                        {
-                            "type": rule_id,
-                            "line": diag.range.start.line + 1,
-                            "start_line": diag.range.start.line + 1,
-                            "end_line": diag.range.end.line + 1,
-                        },
-                        doc_source_for_actions,
-                        file_path_for_comment,
-                    ).suggested_code
-                    if smart_example:
-                        example_code = smart_example
-            except (RuntimeError, ValueError, KeyError) as e:
-                logger.debug("Smart example code generation failed for %s: %s", rule_id, e)
-            if not example_code:
-                suggested = (remediation or {}).get("suggested_code")
-                if suggested and isinstance(suggested, str):
-                    example_code = suggested
-
-            if example_code and _is_actionable_example_code(example_code):
-                code_text = _indent_block(example_code.strip(), indent) + "\n"
-                replace_range = _replacement_range_for_diagnostic(diag, doc_lines)
-                code_edit = lsp.WorkspaceEdit(
-                    changes={
-                        uri: [
-                            lsp.TextEdit(
-                                range=replace_range,
-                                new_text=code_text,
-                            ),
-                        ]
-                    }
-                )
-                replacement_actions.append(
+            # WP7：示例修复属于模板/参考性质，标记为不可应用，不再暴露整行替换 WorkspaceEdit。
+            # C/C++ 文件同样关闭一键应用修复，仅保留文本建议注释与基线/忽略操作。
+            if lang_for_comment not in {"c", "cpp"}:
+                preferred_actions.append(
                     lsp.CodeAction(
-                        title=f"Aegis: 应用示例修复代码（{rule_id}，会替换代码并触发复扫）",
+                        title=f"Aegis: Preview AI Fix ({rule_id})",
                         kind=lsp.CodeActionKind.QuickFix,
                         diagnostics=[diag],
-                        edit=code_edit,
+                        command=lsp.Command(
+                            title="Preview AI Fix",
+                            command="aegisAI.previewFix",
+                            arguments=[
+                                {
+                                    "uri": uri,
+                                    "rule_id": rule_id,
+                                    "start_line": diag.range.start.line + 1,
+                                    "start_character": diag.range.start.character,
+                                    "end_line": diag.range.end.line + 1,
+                                    "end_character": diag.range.end.character,
+                                    "message": diag.message[:500],
+                                }
+                            ],
+                        ),
+                        is_preferred=True,
                     )
                 )
-
-            # AI 修复只暴露为惰性命令。真正的 provider 调用发生在用户显式选择该动作后，
-            # 由 aegis/generateFix 请求处理，避免 VS Code 请求 lightbulb 时提前外发代码。
-            preferred_actions.append(
-                lsp.CodeAction(
-                    title=f"Aegis: Preview AI Fix ({rule_id})",
-                    kind=lsp.CodeActionKind.QuickFix,
-                    diagnostics=[diag],
-                    command=lsp.Command(
-                        title="Preview AI Fix",
-                        command="aegisAI.previewFix",
-                        arguments=[
-                            {
-                                "uri": uri,
-                                "rule_id": rule_id,
-                                "start_line": diag.range.start.line + 1,
-                                "end_line": diag.range.end.line + 1,
-                                "message": diag.message[:500],
-                            }
-                        ],
-                    ),
-                    is_preferred=True,
-                )
-            )
             actions.extend(preferred_actions)
             actions.extend(replacement_actions)
             actions.extend(guidance_actions)
@@ -1291,12 +1249,15 @@ def create_server() -> LanguageServer:
         rule_id = str(payload.get("rule_id", "UNKNOWN")).strip()
         start_line = int(payload.get("start_line", 0))
         end_line = int(payload.get("end_line", start_line))
+        start_character = payload.get("start_character")
+        end_character = payload.get("end_character")
         message = payload.get("message", "")
 
         def _error_response(error_code: str, error_message: str) -> dict[str, Any]:
             return {
                 "uri": fix_uri,
                 "rule_id": rule_id,
+                "applicable": False,
                 "error_code": error_code,
                 "error_message": error_message,
                 "start_line": start_line,
@@ -1309,6 +1270,12 @@ def create_server() -> LanguageServer:
 
         file_path = uri_to_filepath(fix_uri)
         lang = detect_language(file_path)
+
+        if is_cpp_context({"file": file_path, "language": lang}, lang):
+            return _error_response(
+                "cpp_apply_disabled",
+                "C/C++ automatic fix application is disabled; review text remediation guidance manually.",
+            )
 
         # 获取文档源码
         try:
@@ -1388,14 +1355,39 @@ def create_server() -> LanguageServer:
                 "AI reviewed this finding but did not return a safe replacement.",
             )
 
+        validation = validate_applicable_fix(
+            source=source,
+            file_path=file_path,
+            language=lang,
+            finding=finding_like,
+            replacement_code=result.fixed_code,
+            start_line=result.fix_start_line or start_line,
+            start_character=result.fix_start_character
+            if result.fix_start_character is not None
+            else (int(start_character) if isinstance(start_character, int) else None),
+            end_line=result.fix_end_line or end_line,
+            end_character=result.fix_end_character
+            if result.fix_end_character is not None
+            else (int(end_character) if isinstance(end_character, int) else None),
+            is_example=False,
+        )
+        if not validation.applicable:
+            return _error_response(
+                "fix_rejected",
+                validation.rejection_reason or "Fix rejected by AST safety verification.",
+            )
+
         return {
             "uri": fix_uri,
             "rule_id": rule_id,
+            "applicable": True,
             "fixed_code": result.fixed_code,
             "confidence": result.confidence,
             "fix_suggestion": result.fix_suggestion or "",
-            "start_line": result.fix_start_line or start_line,
-            "end_line": result.fix_end_line or end_line,
+            "start_line": validation.start_line or start_line,
+            "start_character": validation.start_character,
+            "end_line": validation.end_line or end_line,
+            "end_character": validation.end_character,
             "requires_review": result.requires_review,
             "status": getattr(result, "status", "complete"),
             "provider_used": getattr(result, "provider_used", None),

@@ -5,8 +5,11 @@ export interface GenerateFixSuccess {
   confidence: number;
   fix_suggestion: string;
   start_line: number;
+  start_character?: number;
   end_line: number;
+  end_character?: number;
   requires_review: boolean;
+  applicable?: boolean;
   error_code?: undefined;
   error_message?: undefined;
 }
@@ -18,8 +21,11 @@ export interface GenerateFixError {
   confidence?: number;
   fix_suggestion?: string;
   start_line?: number;
+  start_character?: number;
   end_line?: number;
+  end_character?: number;
   requires_review?: boolean;
+  applicable?: boolean;
   error_code: string;
   error_message: string;
 }
@@ -35,7 +41,19 @@ export interface GenerateFixFailure {
 export type GenerateFixFailureAction = "Retry" | "Open AI Settings" | "View Logs";
 
 export function isGenerateFixSuccess(result: GenerateFixResponse): result is GenerateFixSuccess {
-  return Boolean(result && !("error_code" in result) && result.fixed_code);
+  if (!result || ("error_code" in result && result.error_code) || !result.fixed_code) {
+    return false;
+  }
+  if (result.applicable === false) {
+    return false;
+  }
+  // WP7: require explicit AST node character boundaries (no whole-line replacement).
+  return (
+    typeof result.start_character === "number" &&
+    typeof result.end_character === "number" &&
+    result.start_character >= 0 &&
+    result.end_character >= 0
+  );
 }
 
 export function getGenerateFixFailure(result: GenerateFixResponse): GenerateFixFailure | undefined {
@@ -63,6 +81,8 @@ export function getGenerateFixFailure(result: GenerateFixResponse): GenerateFixF
           actions: ["Retry", "View Logs"],
         };
       case "no_applicable_fix":
+      case "cpp_apply_disabled":
+      case "fix_rejected":
         return { level: "info", message: `Aegis: ${result.error_message}`, actions: [] };
       default:
         return {
@@ -73,10 +93,18 @@ export function getGenerateFixFailure(result: GenerateFixResponse): GenerateFixF
     }
   }
 
-  if (!result.fixed_code) {
+  if (!result.fixed_code || result.applicable === false) {
     return {
       level: "info",
       message: "Aegis: AI reviewed this finding but did not return a safe replacement.",
+      actions: [],
+    };
+  }
+
+  if (typeof result.start_character !== "number" || typeof result.end_character !== "number") {
+    return {
+      level: "info",
+      message: "Aegis: Fix rejected because it lacks an exact AST node range (whole-line replacement is disabled).",
       actions: [],
     };
   }
