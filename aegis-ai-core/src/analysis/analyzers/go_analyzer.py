@@ -134,6 +134,9 @@ class GoAnalyzer:
             node: Tree-sitter Node
             context: AnalysisContext
         """
+        start_point = getattr(node, "start_point", None)
+        if start_point is not None:
+            context._current_line = start_point[0] + 1
         for rule in self.rules:
             rule.visit(node, context)
 

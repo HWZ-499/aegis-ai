@@ -11,9 +11,18 @@ taint_graph.py - 污点图数据结构
 from __future__ import annotations
 
 import hashlib
+import os
 from dataclasses import dataclass, field
 from enum import Enum, auto
-from typing import Any
+from typing import Any, Literal
+
+
+def resolve_taint_engine(explicit: str | None = None) -> Literal["v1", "v2"]:
+    """Resolve active taint engine version (default 'v1'; opt-in 'v2' via flag or AEGIS_TAINT_ENGINE)."""
+    raw = (explicit if explicit is not None else os.environ.get("AEGIS_TAINT_ENGINE", "v1")).strip().lower()
+    if raw == "v2":
+        return "v2"
+    return "v1"
 
 
 class NodeType(Enum):
@@ -61,6 +70,7 @@ class TaintNode:
     file_path: str = ""  # 文件路径
     line: int = 0  # 行号
     column: int = 0  # 列号
+    scope_qualname: str = ""  # 作用域限定名（WP9 v2）
 
     # 污点信息
     is_tainted: bool = False  # 是否被污染
@@ -78,7 +88,10 @@ class TaintNode:
     def __post_init__(self):
         """自动生成唯一 ID"""
         if not self.id:
-            content = f"{self.file_path}:{self.line}:{self.column}:{self.name}"
+            if self.scope_qualname:
+                content = f"{self.file_path}:{self.scope_qualname}:{self.line}:{self.column}:{self.name}"
+            else:
+                content = f"{self.file_path}:{self.line}:{self.column}:{self.name}"
             self.id = hashlib.md5(content.encode()).hexdigest()[:12]
 
     def __hash__(self):
@@ -262,8 +275,9 @@ class TaintGraph:
         paths = graph.find_paths_to_sinks()
     """
 
-    def __init__(self):
+    def __init__(self, taint_engine: str | None = None):
         """初始化空的污点图"""
+        self.taint_engine: Literal["v1", "v2"] = resolve_taint_engine(taint_engine)
         self._nodes: dict[str, TaintNode] = {}  # id -> node
         self._edges: dict[str, TaintEdge] = {}  # id -> edge
         self._strict_errors: bool = False
@@ -284,6 +298,10 @@ class TaintGraph:
         self._sanitized_names: set[str] = set()
         self._sanitizer_by_var: dict[str, str] = {}  # var_name -> sanitizer_name
 
+        # WP9 v2: (file_path, scope_qualname, var_name) -> TaintNode + 行号作用域索引
+        self._scoped_vars: dict[tuple[str, str, str], TaintNode] = {}
+        self._scope_ranges: list[tuple[str, int, int, str]] = []
+
     def reset(self) -> None:
         """清空图与净化记录，便于同一分析器复用。"""
         self._nodes.clear()
@@ -296,9 +314,58 @@ class TaintGraph:
         self._by_file.clear()
         self._sanitized_names.clear()
         self._sanitizer_by_var.clear()
+        self._scoped_vars.clear()
+        self._scope_ranges.clear()
+
+    def register_scope_range(self, file_path: str, start_line: int, end_line: int, scope_qualname: str) -> None:
+        """Register an AST scope span for line-to-scope lookup in taint_engine=v2."""
+        self._scope_ranges.append((file_path, start_line, end_line, scope_qualname))
+
+    def resolve_scope_for_line(self, file_path: str, line: int) -> str:
+        """Resolve the innermost enclosing scope qualname for (file_path, line)."""
+        if line <= 0:
+            return "<module>"
+        best_scope = "<module>"
+        best_span: int | None = None
+        for fpath, s_line, e_line, qualname in self._scope_ranges:
+            if file_path and fpath and fpath != file_path:
+                continue
+            if s_line <= line <= e_line:
+                span = e_line - s_line
+                if best_span is None or span < best_span or (span == best_span and len(qualname) > len(best_scope)):
+                    best_span = span
+                    best_scope = qualname
+        return best_scope
+
+    def set_scoped_var(self, file_path: str, scope_qualname: str, var_name: str, node: TaintNode) -> None:
+        """Store or update the active node for (file_path, scope_qualname, var_name)."""
+        self._scoped_vars[(file_path, scope_qualname, var_name)] = node
+
+    def get_scoped_var(self, file_path: str, scope_qualname: str, var_name: str) -> TaintNode | None:
+        """Resolve (file_path, scope_qualname, var_name) walking lexical parent scopes up to '<module>'."""
+        parts = scope_qualname.split(".") if scope_qualname else ["<module>"]
+        for depth in range(len(parts), 0, -1):
+            candidate_scope = ".".join(parts[:depth])
+            node = self._scoped_vars.get((file_path, candidate_scope, var_name))
+            if node is not None:
+                return node
+        if file_path:
+            for depth in range(len(parts), 0, -1):
+                candidate_scope = ".".join(parts[:depth])
+                node = self._scoped_vars.get(("", candidate_scope, var_name))
+                if node is not None:
+                    return node
+        return None
 
     def add_node(
-        self, name: str, node_type: NodeType, file_path: str = "", line: int = 0, column: int = 0, **extras
+        self,
+        name: str,
+        node_type: NodeType,
+        file_path: str = "",
+        line: int = 0,
+        column: int = 0,
+        scope_qualname: str = "",
+        **extras,
     ) -> TaintNode:
         """
         添加节点到图中。
@@ -309,6 +376,7 @@ class TaintGraph:
             file_path: 文件路径
             line: 行号
             column: 列号
+            scope_qualname: 作用域限定名（WP9 v2）
             **extras: 额外信息
 
         Returns:
@@ -320,6 +388,7 @@ class TaintGraph:
             file_path=file_path,
             line=line,
             column=column,
+            scope_qualname=scope_qualname,
             extras=extras,
         )
 
@@ -415,15 +484,48 @@ class TaintGraph:
     # 规则层查询 API（2.1 统一污点系统，与 DataFlowTracker 对齐）
     # ──────────────────────────────────────────────
 
-    def has_tracked_var(self, var_name: str, file_path: str = "") -> bool:
-        """变量是否已被追踪（曾出现在数据流中）。"""
-        return self.get_node_by_name(var_name, file_path) is not None
+    def _resolve_var_node(
+        self,
+        var_name: str,
+        file_path: str = "",
+        *,
+        scope: str | None = None,
+        line: int | None = None,
+    ) -> TaintNode | None:
+        if self.taint_engine == "v2":
+            resolved_scope = scope
+            if resolved_scope is None and line is not None and line > 0:
+                resolved_scope = self.resolve_scope_for_line(file_path, line)
+            if resolved_scope is not None:
+                return self.get_scoped_var(file_path, resolved_scope, var_name)
+            module_node = self.get_scoped_var(file_path, "<module>", var_name)
+            if module_node is not None:
+                return module_node
+        return self.get_node_by_name(var_name, file_path)
 
-    def is_var_tainted(self, var_name: str, file_path: str = "") -> bool:
+    def has_tracked_var(
+        self,
+        var_name: str,
+        file_path: str = "",
+        *,
+        scope: str | None = None,
+        line: int | None = None,
+    ) -> bool:
+        """变量是否已被追踪（曾出现在数据流中）。"""
+        return self._resolve_var_node(var_name, file_path, scope=scope, line=line) is not None
+
+    def is_var_tainted(
+        self,
+        var_name: str,
+        file_path: str = "",
+        *,
+        scope: str | None = None,
+        line: int | None = None,
+    ) -> bool:
         """变量是否被污染且未被净化。"""
         if var_name in self._sanitized_names:
             return False
-        node = self.get_node_by_name(var_name, file_path)
+        node = self._resolve_var_node(var_name, file_path, scope=scope, line=line)
         return node is not None and node.is_tainted
 
     def is_var_sanitized(self, var_name: str) -> bool:
@@ -440,13 +542,25 @@ class TaintGraph:
         if sanitizer_name:
             self._sanitizer_by_var[var_name] = sanitizer_name
 
-    def get_taint_source_info(self, var_name: str, file_path: str = "") -> dict[str, Any] | None:
+    def get_taint_source_info(
+        self,
+        var_name: str,
+        file_path: str = "",
+        *,
+        scope: str | None = None,
+        line: int | None = None,
+    ) -> dict[str, Any] | None:
         """
         获取变量的污点来源信息（规则层兼容 DataFlowTracker.get_taint_source）。
         返回 dict: source_type, source_expr, line；若无来源则返回 None。
         """
-        node = self.get_node_by_name(var_name, file_path)
-        if not node or not node.is_tainted:
+        node = self._resolve_var_node(var_name, file_path, scope=scope, line=line)
+        if not node:
+            return None
+        has_sanitize_in = self.taint_engine == "v2" and any(
+            self._edges[eid].edge_type == EdgeType.SANITIZE for eid in self._incoming.get(node.id, set()) if eid in self._edges
+        )
+        if not node.is_tainted and not has_sanitize_in:
             return None
         if node.id in self._sources:
             return {
@@ -681,4 +795,5 @@ __all__ = [
     "TaintEdge",
     "TaintPath",
     "TaintGraph",
+    "resolve_taint_engine",
 ]

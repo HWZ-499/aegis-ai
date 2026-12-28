@@ -26,7 +26,7 @@ from .source_sink_registry import (
     SourceSinkRegistry,
     get_default_registry,
 )
-from .taint_graph import EdgeType, NodeType, TaintGraph, TaintNode, TaintPath
+from .taint_graph import EdgeType, NodeType, TaintGraph, TaintNode, TaintPath, resolve_taint_engine
 
 # Tree-sitter 导入
 try:
@@ -107,6 +107,7 @@ class TaintAnalyzer:
         language: str = "javascript",
         registry: SourceSinkRegistry | None = None,
         initialize_parser: bool = True,
+        taint_engine: str | None = None,
     ):
         """
         初始化污点分析器。
@@ -115,19 +116,24 @@ class TaintAnalyzer:
             language: 目标语言（javascript, typescript, python）
             registry: Source/Sink 注册表（默认使用全局注册表）
             initialize_parser: 是否初始化内部 Parser。调用 analyze_tree() 时可禁用。
+            taint_engine: 污点引擎版本（"v1" 默认 / "v2" 作用域+AST精确匹配开关）
         """
         self.language = language.lower()
         self.registry = registry or get_default_registry()
+        self.taint_engine = resolve_taint_engine(taint_engine)
 
         # 污点图
-        self.graph = TaintGraph()
+        self.graph = TaintGraph(taint_engine=self.taint_engine)
 
         # 当前文件信息
         self._current_file: str = ""
         self._current_code: str = ""
 
         # 变量追踪
-        self._variables: dict[str, TaintNode] = {}  # name -> node
+        self._variables: dict[str, TaintNode] = {}  # v1: name -> node
+        # WP9 v2: (file_path, scope_qualname, var_name) -> node
+        self._scope_stack: list[str] = ["<module>"]
+        self._scoped_variables: dict[tuple[str, str, str], TaintNode] = {}
 
         # 函数摘要追踪（JS 跨函数污点传播）
         # {func_name: {"first_param": str, "tainted": bool}}
@@ -198,6 +204,8 @@ class TaintAnalyzer:
         self._current_code = code
         self.graph.reset()
         self._variables.clear()
+        self._scoped_variables.clear()
+        self._scope_stack = ["<module>"]
         self._tainted_functions.clear()
         self._express_router_vars.clear()
         self._guard_if_nodes.clear()
@@ -228,6 +236,8 @@ class TaintAnalyzer:
         self._current_code = code or ""
         self.graph.reset()
         self._variables.clear()
+        self._scoped_variables.clear()
+        self._scope_stack = ["<module>"]
         self._tainted_functions.clear()
         self._express_router_vars.clear()
         self._guard_if_nodes.clear()
@@ -256,6 +266,178 @@ class TaintAnalyzer:
         paths = self.graph.find_paths_to_sinks()
         return self._generate_findings(paths)
 
+    _SCOPE_NODE_TYPES = frozenset(
+        {
+            "function_definition",
+            "function_declaration",
+            "function_expression",
+            "function",
+            "arrow_function",
+            "method_definition",
+            "method_declaration",
+            "constructor_declaration",
+            "class_definition",
+            "class_declaration",
+            "class",
+            "lambda",
+            "lambda_expression",
+            "func_literal",
+            "anonymous_function_creation_expression",
+        }
+    )
+
+    def _is_v2(self) -> bool:
+        return self.taint_engine == "v2"
+
+    def _current_scope(self) -> str:
+        return self._scope_stack[-1] if self._scope_stack else "<module>"
+
+    def _scope_qualname_for_node(self, node: Any) -> str | None:
+        """Compute qualified scope name for a scope-introducing AST node."""
+        if node.type not in self._SCOPE_NODE_TYPES:
+            return None
+        parent_scope = self._current_scope()
+        line = node.start_point[0] + 1 if hasattr(node, "start_point") else 0
+        col = node.start_point[1] if hasattr(node, "start_point") else 0
+        name: str | None = None
+        for child in node.children:
+            if child.type in ("identifier", "property_identifier", "name", "type_identifier"):
+                name = self._get_node_text(child)
+                if name:
+                    break
+        if not name:
+            name = f"<anon>@L{line}C{col}"
+        return f"{parent_scope}.{name}"
+
+    def _set_var(self, var_name: str, node: TaintNode, *, scope: str | None = None) -> None:
+        """Store a variable node in v1 flat dict or v2 (file, scope, var) table."""
+        if self._is_v2():
+            target_scope = scope or self._current_scope()
+            node.scope_qualname = target_scope
+            self._scoped_variables[(self._current_file, target_scope, var_name)] = node
+            self.graph.set_scoped_var(self._current_file, target_scope, var_name, node)
+        else:
+            self._variables[var_name] = node
+
+    def _get_var(self, var_name: str, *, scope: str | None = None) -> TaintNode | None:
+        """Look up a variable node respecting lexical scope hierarchy in v2."""
+        if self._is_v2():
+            target_scope = scope or self._current_scope()
+            parts = target_scope.split(".")
+            for depth in range(len(parts), 0, -1):
+                candidate = ".".join(parts[:depth])
+                found = self._scoped_variables.get((self._current_file, candidate, var_name))
+                if found is not None:
+                    return found
+            return None
+        return self._variables.get(var_name)
+
+    def _extract_ast_identifiers(self, expr_node: Any) -> set[str]:
+        """Extract exact referenced variable identifiers from a Tree-sitter expression AST (WP9 Stage A)."""
+        if expr_node is None or not TREE_SITTER_AVAILABLE or not isinstance(expr_node, Node):
+            return set()
+
+        result: set[str] = set()
+
+        def _walk(node: Any) -> None:
+            ntype = node.type
+            # Skip non-interpolated literals and comments
+            if ntype in (
+                "comment",
+                "number",
+                "integer",
+                "float",
+                "true",
+                "false",
+                "none",
+                "null",
+                "undefined",
+                "string_fragment",
+                "string_content",
+                "escape_sequence",
+            ):
+                return
+
+            # String nodes: only descend into interpolation / template substitution children
+            if ntype in ("string", "template_string", "formatted_string", "encapsed_string"):
+                for child in node.children:
+                    if child.type in ("interpolation", "template_substitution", "variable_name", "subscript_expression"):
+                        _walk(child)
+                return
+
+            # Direct variable identifiers
+            if ntype in ("identifier", "variable_name"):
+                text = self._get_node_text(node)
+                if text:
+                    result.add(text)
+                return
+
+            # Member/attribute access: collect full dotted expr AND recurse ONLY on base object (never property name)
+            if ntype in (
+                "member_expression",
+                "attribute",
+                "field_access",
+                "selector_expression",
+                "member_access_expression",
+                "object_member_expression",
+            ):
+                full_text = self._get_node_text(node)
+                if full_text:
+                    result.add(full_text)
+                for child in node.children:
+                    if child.type not in (".", "->", "?.", "::"):
+                        _walk(child)
+                        break
+                return
+
+            # Object literal pair { key: value } -> only value references variables
+            if ntype == "pair":
+                seen_colon = False
+                for child in node.children:
+                    if child.type == ":":
+                        seen_colon = True
+                        continue
+                    if seen_colon:
+                        _walk(child)
+                return
+
+            # Python keyword argument fn(key=value) -> only value references variables
+            if ntype == "keyword_argument":
+                seen_eq = False
+                for child in node.children:
+                    if child.type == "=":
+                        seen_eq = True
+                        continue
+                    if seen_eq:
+                        _walk(child)
+                return
+
+            # Function/method calls -> recurse into arguments and receiver object of member callee
+            if ntype in ("call", "call_expression", "method_invocation"):
+                for child in node.children:
+                    if child.type in ("arguments", "argument_list"):
+                        _walk(child)
+                    elif child.type in (
+                        "member_expression",
+                        "attribute",
+                        "field_access",
+                        "selector_expression",
+                        "member_access_expression",
+                        "object_member_expression",
+                    ):
+                        # Only base receiver object (e.g., `tainted_str.strip()` references `tainted_str`)
+                        for sub in child.children:
+                            if sub.type not in (".", "->", "?.", "::"):
+                                _walk(sub)
+                                break
+                return
+
+            for child in node.children:
+                _walk(child)
+
+        _walk(expr_node)
+        return result
+
     def _collect_assignments(self, node: Any) -> None:
         """
         收集变量声明和赋值。
@@ -269,54 +451,68 @@ class TaintAnalyzer:
         if not TREE_SITTER_AVAILABLE or not isinstance(node, Node):
             return
 
-        # JavaScript 变量声明（含解构）
-        if node.type in ("variable_declaration", "lexical_declaration"):
-            self._process_js_var_declaration(node)
+        pushed_scope = False
+        if self._is_v2():
+            new_scope = self._scope_qualname_for_node(node)
+            if new_scope is not None:
+                start_line = node.start_point[0] + 1 if hasattr(node, "start_point") else 0
+                end_line = node.end_point[0] + 1 if hasattr(node, "end_point") else start_line
+                self.graph.register_scope_range(self._current_file, start_line, end_line, new_scope)
+                self._scope_stack.append(new_scope)
+                pushed_scope = True
 
-        # Java 变量声明与赋值
-        elif self.language == "java" and node.type in ("local_variable_declaration", "assignment_expression"):
-            self._process_java_assignment(node)
+        try:
+            # JavaScript 变量声明（含解构）
+            if node.type in ("variable_declaration", "lexical_declaration"):
+                self._process_js_var_declaration(node)
 
-        # Go 变量声明与赋值
-        elif self.language == "go" and node.type in ("short_var_declaration", "assignment_statement"):
-            self._process_go_assignment(node)
+            # Java 变量声明与赋值
+            elif self.language == "java" and node.type in ("local_variable_declaration", "assignment_expression"):
+                self._process_java_assignment(node)
 
-        # JavaScript / PHP 赋值表达式
-        elif node.type == "assignment_expression":
-            if self.language == "php":
-                self._process_php_assignment(node)
-            else:
-                self._process_js_assignment(node)
+            # Go 变量声明与赋值
+            elif self.language == "go" and node.type in ("short_var_declaration", "assignment_statement"):
+                self._process_go_assignment(node)
 
-        # Express 路由回调：app.get('/path', (req, res) => ...) 中 req 标记为 Source
-        elif node.type == "call_expression" and self.language in ("javascript", "typescript"):
-            self._check_express_route(node)
+            # JavaScript / PHP 赋值表达式
+            elif node.type == "assignment_expression":
+                if self.language == "php":
+                    self._process_php_assignment(node)
+                else:
+                    self._process_js_assignment(node)
 
-        # 具名函数定义：function foo(req, res) { ... }
-        # 若首参数名匹配已知 Source（req/request），注册为"污点处理函数摘要"
-        elif node.type == "function_declaration" and self.language in ("javascript", "typescript"):
-            self._register_named_handler_function(node)
+            # Express 路由回调：app.get('/path', (req, res) => ...) 中 req 标记为 Source
+            elif node.type == "call_expression" and self.language in ("javascript", "typescript"):
+                self._check_express_route(node)
 
-        # Python 赋值（tree-sitter Python 用 "assignment"，子节点用 "=" 分隔）
-        elif node.type == "assignment":
-            self._process_py_assignment(node)
+            # 具名函数定义：function foo(req, res) { ... }
+            # 若首参数名匹配已知 Source（req/request），注册为"污点处理函数摘要"
+            elif node.type == "function_declaration" and self.language in ("javascript", "typescript"):
+                self._register_named_handler_function(node)
 
-        # PHP 变量赋值（部分 grammar 使用 expression_statement 包裹 assignment_expression）
-        elif node.type == "expression_statement" and self.language == "php":
+            # Python 赋值（tree-sitter Python 用 "assignment"，子节点用 "=" 分隔）
+            elif node.type == "assignment":
+                self._process_py_assignment(node)
+
+            # PHP 变量赋值（部分 grammar 使用 expression_statement 包裹 assignment_expression）
+            elif node.type == "expression_statement" and self.language == "php":
+                for child in node.children:
+                    if child.type == "assignment_expression":
+                        self._process_php_assignment(child)
+                        break
+
+            # Guard Clause / Early Return 净化传播
+            # 识别 if (!valid) return; / if (!isNum) { throw ...; } 等模式
+            # 这类防御性代码意味着后续代码中被检查的变量已通过验证
+            elif node.type == "if_statement":
+                self._check_guard_clause(node)
+
+            # 递归处理子节点
             for child in node.children:
-                if child.type == "assignment_expression":
-                    self._process_php_assignment(child)
-                    break
-
-        # Guard Clause / Early Return 净化传播
-        # 识别 if (!valid) return; / if (!isNum) { throw ...; } 等模式
-        # 这类防御性代码意味着后续代码中被检查的变量已通过验证
-        elif node.type == "if_statement":
-            self._check_guard_clause(node)
-
-        # 递归处理子节点
-        for child in node.children:
-            self._collect_assignments(child)
+                self._collect_assignments(child)
+        finally:
+            if pushed_scope:
+                self._scope_stack.pop()
 
     # Guard Clause 早返回动词：检测到这些节点时认为是提前退出
     _GUARD_EXIT_TYPES = frozenset(
@@ -647,15 +843,17 @@ class TaintAnalyzer:
                 if arg.type in ("arrow_function", "function_expression", "function"):
                     req_param = self._extract_first_param(arg)
                     if req_param:
+                        cb_scope = self._scope_qualname_for_node(arg) if self._is_v2() else ""
                         n = self.graph.add_node(
                             name=req_param,
                             node_type=NodeType.SOURCE,
                             file_path=self._current_file,
                             line=line,
+                            scope_qualname=cb_scope or "",
                             source_pattern="express_route_callback",
                             code_snippet=req_param,
                         )
-                        self._variables[req_param] = n
+                        self._set_var(req_param, n, scope=cb_scope or None)
                     return
 
     def _extract_first_param(self, func_node: Any) -> str | None:
@@ -745,16 +943,17 @@ class TaintAnalyzer:
         }
 
         # 将函数内的 first_param 标记为 Source 节点（使函数体内的分析可见）
-        if first_param not in self._variables:
+        if self._get_var(first_param) is None:
             n = self.graph.add_node(
                 name=first_param,
                 node_type=NodeType.SOURCE,
                 file_path=self._current_file,
                 line=line,
+                scope_qualname=self._current_scope() if self._is_v2() else "",
                 source_pattern="named_handler_first_param",
                 code_snippet=f"function {func_name}({', '.join(params)})",
             )
-            self._variables[first_param] = n
+            self._set_var(first_param, n)
 
         logger.debug(
             "函数摘要注册: %s(%s, ...) → first_param '%s' 标记为 tainted",
@@ -807,16 +1006,18 @@ class TaintAnalyzer:
         }
 
         # 将首参数标记为 Source 节点
-        if first_param not in self._variables:
+        arrow_scope = self._scope_qualname_for_node(func_node) if self._is_v2() else None
+        if self._get_var(first_param, scope=arrow_scope) is None:
             n = self.graph.add_node(
                 name=first_param,
                 node_type=NodeType.SOURCE,
                 file_path=self._current_file,
                 line=line,
+                scope_qualname=arrow_scope or "",
                 source_pattern="arrow_function_first_param",
                 code_snippet=f"const {var_name} = ({first_param}, ...) => {{...}}",
             )
-            self._variables[first_param] = n
+            self._set_var(first_param, n, scope=arrow_scope)
 
         logger.debug(
             "箭头函数摘要注册: const %s = (%s, ...) => {...}，first_param '%s' 标记为 tainted",
@@ -891,7 +1092,7 @@ class TaintAnalyzer:
                             var_name,
                             value_text[:60],
                         )
-                    self._register_variable(var_name, value_text, line)
+                    self._register_variable(var_name, value_text, line, value_node=value_node)
 
     def _extract_destructured_properties(self, pattern_node: Any) -> list[str]:
         """
@@ -922,19 +1123,25 @@ class TaintAnalyzer:
 
     def _process_js_destructuring(self, properties: list[str], source_expr: str, line: int) -> None:
         """解构赋值：若 source_expr 为 Source 或已污染变量，则解构出的属性继承污点。"""
-        src_node = self.graph.get_node_by_name(source_expr, self._current_file) or self._variables.get(source_expr)
+        src_node = (
+            self._get_var(source_expr)
+            if self._is_v2()
+            else (self.graph.get_node_by_name(source_expr, self._current_file) or self._variables.get(source_expr))
+        )
         source_pattern = self.registry.find_source(source_expr, self.language)
         source_tainted = source_pattern is not None or (src_node is not None and src_node.is_tainted)
+        scope_qn = self._current_scope() if self._is_v2() else ""
         if source_tainted and src_node is None and source_pattern is not None:
             src_node = self.graph.add_node(
                 name=source_expr,
                 node_type=NodeType.SOURCE,
                 file_path=self._current_file,
                 line=line,
+                scope_qualname=scope_qn,
                 source_pattern=source_pattern.name,
                 code_snippet=source_expr,
             )
-            self._variables[source_expr] = src_node
+            self._set_var(source_expr, src_node)
         for prop in properties:
             if source_tainted:
                 node = self.graph.add_node(
@@ -942,11 +1149,12 @@ class TaintAnalyzer:
                     node_type=NodeType.VARIABLE,
                     file_path=self._current_file,
                     line=line,
+                    scope_qualname=scope_qn,
                     code_snippet=f"{prop} = {source_expr}.{prop}",
                 )
                 node.is_tainted = True
                 node.taint_level = 4
-                self._variables[prop] = node
+                self._set_var(prop, node)
                 if src_node:
                     self.graph.add_edge(
                         src_node.id,
@@ -961,14 +1169,16 @@ class TaintAnalyzer:
                     node_type=NodeType.VARIABLE,
                     file_path=self._current_file,
                     line=line,
+                    scope_qualname=scope_qn,
                     code_snippet=f"{prop} = {source_expr}.{prop}",
                 )
-                self._variables[prop] = node
+                self._set_var(prop, node)
 
     def _process_js_assignment(self, node: Any) -> None:
         """处理 JavaScript 赋值表达式"""
         left_text = None
         right_text = None
+        right_node = None
 
         for i, child in enumerate(node.children):
             if i == 0:  # 左侧
@@ -976,6 +1186,7 @@ class TaintAnalyzer:
             elif child.type == "=":
                 continue
             else:  # 右侧
+                right_node = child
                 right_text = self._get_node_text(child)
 
         if left_text and right_text:
@@ -988,7 +1199,7 @@ class TaintAnalyzer:
                     left_text,
                     right_text[:60],
                 )
-            self._register_variable(left_text, right_text, line)
+            self._register_variable(left_text, right_text, line, value_node=right_node)
 
     def _process_php_assignment(self, node: Any) -> None:
         """
@@ -1001,17 +1212,19 @@ class TaintAnalyzer:
             return
         left_text: str | None = None
         right_text: str | None = None
+        right_node: Any = None
         for child in node.children:
             if child.type in ("=", ".=", "+=", "-="):
                 continue
             if left_text is None:
                 left_text = self._get_node_text(child)
             else:
+                right_node = child
                 right_text = self._get_node_text(child)
                 break
         if left_text and right_text:
             line = node.start_point[0] + 1 if hasattr(node, "start_point") else 0
-            self._register_variable(left_text, right_text, line)
+            self._register_variable(left_text, right_text, line, value_node=right_node)
 
     def _process_java_assignment(self, node: Any) -> None:
         """
@@ -1045,24 +1258,26 @@ class TaintAnalyzer:
                     if not name or not value:
                         continue
                     line = child.start_point[0] + 1 if hasattr(child, "start_point") else 0
-                    self._register_variable(name, value, line)
+                    self._register_variable(name, value, line, value_node=value_node)
             return
 
         # 一般赋值表达式：left op right
         if node.type == "assignment_expression":
             left_text: str | None = None
             right_text: str | None = None
+            right_node: Any = None
             for child in node.children:
                 if child.type in ("=", "+=", "-=", "*=", "/=", "&=", "|=", "^=", "%=", "<<=", ">>="):
                     continue
                 if left_text is None:
                     left_text = self._get_node_text(child)
                 else:
+                    right_node = child
                     right_text = self._get_node_text(child)
                     break
             if left_text and right_text:
                 line = node.start_point[0] + 1 if hasattr(node, "start_point") else 0
-                self._register_variable(left_text, right_text, line)
+                self._register_variable(left_text, right_text, line, value_node=right_node)
 
     def _process_go_assignment(self, node: Any) -> None:
         """
@@ -1096,7 +1311,7 @@ class TaintAnalyzer:
                 name = self._get_node_text(left) or ""
                 right_text = self._get_node_text(right_nodes[idx]) or ""
                 if name and right_text:
-                    self._register_variable(name, right_text, line)
+                    self._register_variable(name, right_text, line, value_node=right_nodes[idx])
             return
 
         # 一般赋值语句：expression_list op expression_list
@@ -1122,7 +1337,7 @@ class TaintAnalyzer:
                 right_text = self._get_node_text(right_exprs[0]) or ""
                 if right_text:
                     line = node.start_point[0] + 1 if hasattr(node, "start_point") else 0
-                    self._register_variable(left_names[0], right_text, line)
+                    self._register_variable(left_names[0], right_text, line, value_node=right_exprs[0])
 
     def _process_py_assignment(self, node: Any) -> None:
         """
@@ -1165,7 +1380,7 @@ class TaintAnalyzer:
 
         for var_name in left_names:
             # 优先用 normalized 匹配 source；注册时保留原始 right_text 作 code_snippet
-            self._register_variable_py(var_name, normalized_right, right_text, line)
+            self._register_variable_py(var_name, normalized_right, right_text, line, value_node=right_node)
 
     # ------------------------------------------------------------------
     # Python 专属辅助
@@ -1189,7 +1404,15 @@ class TaintAnalyzer:
         """
         return self._PY_SOURCE_STRIP_RE.sub("", expr).strip()
 
-    def _register_variable_py(self, name: str, normalized_value: str, raw_value: str, line: int) -> None:
+    def _register_variable_py(
+        self,
+        name: str,
+        normalized_value: str,
+        raw_value: str,
+        line: int,
+        *,
+        value_node: Any = None,
+    ) -> None:
         """
         Python 专用变量注册。
 
@@ -1197,18 +1420,32 @@ class TaintAnalyzer:
         - Sanitizer 检查仍用 *raw_value*（更精确）。
         - code_snippet 使用 ``name = raw_value``。
         """
+        scope_qn = self._current_scope() if self._is_v2() else ""
         # Sanitizer 检查
         sanitizer_pattern = self.registry.find_sanitizer(raw_value, self.language)
         if sanitizer_pattern:
+            prev_self = self._get_var(name) if self._is_v2() else None
             node = self.graph.add_node(
                 name=name,
                 node_type=NodeType.VARIABLE,
                 file_path=self._current_file,
                 line=line,
+                scope_qualname=scope_qn,
                 code_snippet=f"{name} = {raw_value}",
             )
             node.is_tainted = False
-            self._variables[name] = node
+            self._set_var(name, node)
+            if self._is_v2():
+                for ref_ident in self._extract_ast_identifiers(value_node):
+                    src_var = prev_self if ref_ident == name else self._get_var(ref_ident)
+                    if src_var is not None and (src_var.is_tainted or src_var.id in self.graph._sources):
+                        self.graph.add_edge(
+                            src_var.id,
+                            node.id,
+                            EdgeType.SANITIZE,
+                            line=line,
+                            description=f"Sanitized by {sanitizer_pattern.name}: {ref_ident} -> {name}",
+                        )
             self.graph.mark_sanitized(name, sanitizer_pattern.name)
             return
 
@@ -1220,6 +1457,7 @@ class TaintAnalyzer:
                 node_type=NodeType.SOURCE,
                 file_path=self._current_file,
                 line=line,
+                scope_qualname=scope_qn,
                 source_pattern=source_pattern.name,
                 code_snippet=f"{name} = {raw_value}",
             )
@@ -1229,36 +1467,64 @@ class TaintAnalyzer:
                 node_type=NodeType.VARIABLE,
                 file_path=self._current_file,
                 line=line,
+                scope_qualname=scope_qn,
                 code_snippet=f"{name} = {raw_value}",
             )
 
-        self._variables[name] = node
+        prev_self = self._get_var(name) if self._is_v2() else None
+        self._set_var(name, node)
 
-        # 污点传播：右值中引用了已知污染变量
-        for var_name, var_node in list(self._variables.items()):
-            if var_name != name and var_node.is_tainted and var_name in raw_value:
-                self.graph.add_edge(
-                    var_node.id,
-                    node.id,
-                    EdgeType.PROPAGATION,
-                    line=line,
-                    description=f"Taint propagation: {var_name} -> {name}",
-                )
+        # 污点传播：WP9 v2 使用纯 AST 标识符节点精确匹配，v1 保持原行为
+        if self._is_v2():
+            for ref_ident in self._extract_ast_identifiers(value_node):
+                var_node = prev_self if ref_ident == name else self._get_var(ref_ident)
+                if var_node is not None and var_node.is_tainted:
+                    self.graph.add_edge(
+                        var_node.id,
+                        node.id,
+                        EdgeType.PROPAGATION,
+                        line=line,
+                        description=f"Taint propagation: {ref_ident} -> {name}",
+                    )
+        else:
+            for var_name, var_node in list(self._variables.items()):
+                if var_name != name and var_node.is_tainted and var_name in raw_value:
+                    self.graph.add_edge(
+                        var_node.id,
+                        node.id,
+                        EdgeType.PROPAGATION,
+                        line=line,
+                        description=f"Taint propagation: {var_name} -> {name}",
+                    )
 
-    def _register_variable(self, name: str, value: str, line: int) -> None:
+    def _register_variable(self, name: str, value: str, line: int, *, value_node: Any = None) -> None:
         """注册变量到污点图。2.1 增加：Sanitizer 感知（parseInt/escapeHtml 等标记为已净化）。"""
+        scope_qn = self._current_scope() if self._is_v2() else ""
         # 检查值是否经过 Sanitizer（如 parseInt(x)、escapeHtml(x)）
         sanitizer_pattern = self.registry.find_sanitizer(value, self.language)
         if sanitizer_pattern:
+            prev_self = self._get_var(name) if self._is_v2() else None
             node = self.graph.add_node(
                 name=name,
                 node_type=NodeType.VARIABLE,
                 file_path=self._current_file,
                 line=line,
+                scope_qualname=scope_qn,
                 code_snippet=f"{name} = {value}",
             )
             node.is_tainted = False
-            self._variables[name] = node
+            self._set_var(name, node)
+            if self._is_v2():
+                for ref_ident in self._extract_ast_identifiers(value_node):
+                    src_var = prev_self if ref_ident == name else self._get_var(ref_ident)
+                    if src_var is not None and (src_var.is_tainted or src_var.id in self.graph._sources):
+                        self.graph.add_edge(
+                            src_var.id,
+                            node.id,
+                            EdgeType.SANITIZE,
+                            line=line,
+                            description=f"Sanitized by {sanitizer_pattern.name}: {ref_ident} -> {name}",
+                        )
             self.graph.mark_sanitized(name, sanitizer_pattern.name)
             return
 
@@ -1272,6 +1538,7 @@ class TaintAnalyzer:
                 node_type=NodeType.SOURCE,
                 file_path=self._current_file,
                 line=line,
+                scope_qualname=scope_qn,
                 source_pattern=source_pattern.name,
                 code_snippet=f"{name} = {value}",
             )
@@ -1282,28 +1549,42 @@ class TaintAnalyzer:
                 node_type=NodeType.VARIABLE,
                 file_path=self._current_file,
                 line=line,
+                scope_qualname=scope_qn,
                 code_snippet=f"{name} = {value}",
             )
 
         # 记录变量映射
-        self._variables[name] = node
+        prev_self = self._get_var(name) if self._is_v2() else None
+        self._set_var(name, node)
 
         # 函数摘要传播：若右值是对已注册"污点处理函数"的调用
         # 例如：const result = validate(req, res) 且 validate 在 _tainted_functions 中
         # 则将 result 也标记为 tainted
-        self._propagate_taint_from_function_call(name, value, node, line)
+        self._propagate_taint_from_function_call(name, value, node, line, value_node=value_node)
 
-        # 检查值是否引用了已知变量（污点传播：拼接/模板字符串等）
-        for var_name, var_node in self._variables.items():
-            if var_name != name and var_name in value:
-                # 添加传播边
-                self.graph.add_edge(
-                    var_node.id,
-                    node.id,
-                    EdgeType.PROPAGATION,
-                    line=line,
-                    description=f"Taint propagation: {var_name} -> {name}",
-                )
+        # 检查值是否引用了已知变量（污点传播：WP9 v2 纯 AST 精确匹配，v1 保持原逻辑）
+        if self._is_v2():
+            for ref_ident in self._extract_ast_identifiers(value_node):
+                var_node = prev_self if ref_ident == name else self._get_var(ref_ident)
+                if var_node is not None and var_node.is_tainted:
+                    self.graph.add_edge(
+                        var_node.id,
+                        node.id,
+                        EdgeType.PROPAGATION,
+                        line=line,
+                        description=f"Taint propagation: {ref_ident} -> {name}",
+                    )
+        else:
+            for var_name, var_node in self._variables.items():
+                if var_name != name and var_name in value:
+                    # 添加传播边
+                    self.graph.add_edge(
+                        var_node.id,
+                        node.id,
+                        EdgeType.PROPAGATION,
+                        line=line,
+                        description=f"Taint propagation: {var_name} -> {name}",
+                    )
 
     # 函数调用模式：捕获 funcName(...)
     _FUNC_CALL_RE = re.compile(r"^([\w$]+)\s*\(")
@@ -1314,6 +1595,8 @@ class TaintAnalyzer:
         value: str,
         node: TaintNode,
         line: int,
+        *,
+        value_node: Any = None,
     ) -> None:
         """
         函数摘要传播：若右值是对已注册污点处理函数的调用，
@@ -1361,6 +1644,37 @@ class TaintAnalyzer:
             return
 
         # 检查调用参数中是否包含已 tainted 的变量
+        if self._is_v2():
+            arg_idents = self._extract_ast_identifiers(value_node)
+            matched_source: TaintNode | None = None
+            matched_var = ""
+            for ref_ident in arg_idents:
+                tnode = self._get_var(ref_ident)
+                if tnode is not None and (tnode.is_tainted or tnode.node_type == NodeType.SOURCE):
+                    matched_source = tnode
+                    matched_var = ref_ident
+                    break
+            first_param = func_summary.get("first_param", "")
+            arg_tainted = matched_source is not None or (bool(first_param) and first_param in arg_idents)
+            if arg_tainted:
+                node.is_tainted = True
+                node.taint_level = max(node.taint_level, 3)
+                if matched_source is not None:
+                    self.graph.add_edge(
+                        matched_source.id,
+                        node.id,
+                        EdgeType.PROPAGATION,
+                        line=line,
+                        description=f"function summary: {matched_var} -> {called_func}() -> {var_name}",
+                    )
+                logger.debug(
+                    "函数摘要污点传播(v2): %s = %s(...) 中参数 tainted，%s 标记为 tainted",
+                    var_name,
+                    called_func,
+                    var_name,
+                )
+            return
+
         call_args_text = value[m.end() :]  # 取括号内的参数文本
         arg_tainted = any(
             tvar in call_args_text
@@ -1405,30 +1719,41 @@ class TaintAnalyzer:
         if not TREE_SITTER_AVAILABLE or not isinstance(node, Node):
             return
 
-        # 函数调用（JS: call_expression，Python: call，PHP: function_call_expression，Java: method_invocation/object_creation_expression）
-        if node.type in (
-            "call_expression",
-            "call",
-            "function_call_expression",
-            "method_invocation",
-            "object_creation_expression",
-        ):
-            self._check_call_expression(node)
+        pushed_scope = False
+        if self._is_v2():
+            new_scope = self._scope_qualname_for_node(node)
+            if new_scope is not None:
+                self._scope_stack.append(new_scope)
+                pushed_scope = True
 
-        # 成员/属性表达式（JS: member_expression，Python: attribute，PHP: member_access_expression / object_member_expression，Java: field_access，Go: selector_expression）
-        elif node.type in (
-            "member_expression",
-            "attribute",
-            "member_access_expression",
-            "object_member_expression",
-            "field_access",
-            "selector_expression",
-        ):
-            self._check_member_expression(node)
+        try:
+            # 函数调用（JS: call_expression，Python: call，PHP: function_call_expression，Java: method_invocation/object_creation_expression）
+            if node.type in (
+                "call_expression",
+                "call",
+                "function_call_expression",
+                "method_invocation",
+                "object_creation_expression",
+            ):
+                self._check_call_expression(node)
 
-        # 递归处理子节点
-        for child in node.children:
-            self._identify_sources_and_sinks(child)
+            # 成员/属性表达式（JS: member_expression，Python: attribute，PHP: member_access_expression / object_member_expression，Java: field_access，Go: selector_expression）
+            elif node.type in (
+                "member_expression",
+                "attribute",
+                "member_access_expression",
+                "object_member_expression",
+                "field_access",
+                "selector_expression",
+            ):
+                self._check_member_expression(node)
+
+            # 递归处理子节点
+            for child in node.children:
+                self._identify_sources_and_sinks(child)
+        finally:
+            if pushed_scope:
+                self._scope_stack.pop()
 
     def _check_call_expression(self, node: Any) -> None:
         """
@@ -1574,14 +1899,17 @@ class TaintAnalyzer:
         # 检查是否是 Source（如 req.body）
         source_pattern = self.registry.find_source(expr_text, self.language)
         if source_pattern:
-            self.graph.add_node(
+            src_node = self.graph.add_node(
                 name=expr_text,
                 node_type=NodeType.SOURCE,
                 file_path=self._current_file,
                 line=line,
+                scope_qualname=self._current_scope() if self._is_v2() else "",
                 source_pattern=source_pattern.name,
                 code_snippet=expr_text,
             )
+            if self._is_v2():
+                self._set_var(expr_text, src_node)
 
     def _check_call_arguments(self, call_node: Any, sink_node: TaintNode) -> None:
         """
@@ -1623,16 +1951,15 @@ class TaintAnalyzer:
         # ── identifier / variable_name（PHP $var）：查已知变量表 ──
         if atype in ("identifier", "variable_name"):
             var_name = self._get_node_text(arg_node) or ""
-            if var_name in self._variables:
-                var_node = self._variables[var_name]
-                if var_node.is_tainted:
-                    self.graph.add_edge(
-                        var_node.id,
-                        sink_node.id,
-                        EdgeType.PARAMETER_PASS,
-                        line=sink_node.line,
-                        description=f"Tainted argument: {var_name}",
-                    )
+            var_node = self._get_var(var_name)
+            if var_node is not None and var_node.is_tainted:
+                self.graph.add_edge(
+                    var_node.id,
+                    sink_node.id,
+                    EdgeType.PARAMETER_PASS,
+                    line=sink_node.line,
+                    description=f"Tainted argument: {var_name}",
+                )
             return
 
         # ── binary_expression（JS）/ binary_operator（Python）：递归两侧 ──
@@ -1863,8 +2190,10 @@ class TaintAnalyzer:
 
     def reset(self) -> None:
         """重置分析器状态"""
-        self.graph = TaintGraph()
+        self.graph = TaintGraph(taint_engine=self.taint_engine)
         self._variables.clear()
+        self._scoped_variables.clear()
+        self._scope_stack = ["<module>"]
         self._tainted_functions.clear()
         self._express_router_vars.clear()
         self._guard_if_nodes.clear()

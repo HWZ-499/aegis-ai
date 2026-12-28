@@ -154,6 +154,10 @@ class JavaScriptAnalyzer:
                 self._traverse_tree(child, context)
             return
 
+        start_point = getattr(node, "start_point", None)
+        if start_point is not None:
+            context._current_line = start_point[0] + 1
+
         # 对当前节点调用所有规则的 visit
         for rule in self.rules:
             rule.visit(node, context)

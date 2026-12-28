@@ -132,6 +132,7 @@ class AnalysisContext:
     # 仍抑制同一位置的重复上报。默认 False，完全保持旧入口语义。
     _position_aware_dedup: bool = field(default=False, repr=False)
     _current_node_span: tuple[int, int, int, int | None] | None = field(default=None, repr=False)
+    _current_line: int = field(default=0, repr=False)
     _seen_position_keys: set[tuple[str, int, str, tuple[int, int, int, int | None] | None]] = field(
         default_factory=set, repr=False
     )
@@ -249,9 +250,12 @@ class AnalysisContext:
     # 污点查询便捷方法
     # ──────────────────────────────────────────────
 
-    def is_var_tainted(self, var_name: str) -> bool:
+    def is_var_tainted(self, var_name: str, *, line: int | None = None) -> bool:
         """检查变量是否被污染（且未经净化）。优先查 taint_graph，否则 dataflow_tracker。"""
         if self.taint_graph is not None:
+            if getattr(self.taint_graph, "taint_engine", "v1") == "v2":
+                effective_line = line if line is not None else (self._current_line or None)
+                return cast(bool, self.taint_graph.is_var_tainted(var_name, str(self.file_path), line=effective_line))
             return cast(bool, self.taint_graph.is_var_tainted(var_name, str(self.file_path)))
         if self.dataflow_tracker:
             return cast(bool, self.dataflow_tracker.is_tainted(var_name))
@@ -273,21 +277,28 @@ class AnalysisContext:
             return cast(str | None, self.dataflow_tracker.get_sanitizer_name(var_name))
         return None
 
-    def has_tracked_var(self, var_name: str) -> bool:
+    def has_tracked_var(self, var_name: str, *, line: int | None = None) -> bool:
         """变量是否已被追踪。优先查 taint_graph，否则 dataflow_tracker。"""
         if self.taint_graph is not None:
+            if getattr(self.taint_graph, "taint_engine", "v1") == "v2":
+                effective_line = line if line is not None else (self._current_line or None)
+                return cast(bool, self.taint_graph.has_tracked_var(var_name, str(self.file_path), line=effective_line))
             return cast(bool, self.taint_graph.has_tracked_var(var_name, str(self.file_path)))
         if self.dataflow_tracker:
             return cast(bool, self.dataflow_tracker.has_tracked_var(var_name))
         return False
 
-    def get_taint_source(self, var_name: str) -> Any | None:
+    def get_taint_source(self, var_name: str, *, line: int | None = None) -> Any | None:
         """
         获取变量的污点来源信息（规则层兼容）。
         返回具有 .source_expr / .source_type / .line 的对象，无则 None。
         """
         if self.taint_graph is not None:
-            info = self.taint_graph.get_taint_source_info(var_name, str(self.file_path))
+            if getattr(self.taint_graph, "taint_engine", "v1") == "v2":
+                effective_line = line if line is not None else (self._current_line or None)
+                info = self.taint_graph.get_taint_source_info(var_name, str(self.file_path), line=effective_line)
+            else:
+                info = self.taint_graph.get_taint_source_info(var_name, str(self.file_path))
             return SimpleNamespace(**info) if info else None
         if self.dataflow_tracker:
             return self.dataflow_tracker.get_taint_source(var_name)

@@ -497,7 +497,15 @@ def main() -> None:
         default=None,
         help="可选稳定基线阈值 JSON；启用后同时要求 clean provenance，并在回归时以退出码 3 失败",
     )
+    parser.add_argument(
+        "--taint-engine",
+        choices=("v1", "v2"),
+        default=None,
+        help="选择污点分析引擎版本（默认使用环境变量或 v1）",
+    )
     args = parser.parse_args()
+    if args.taint_engine is not None:
+        os.environ["AEGIS_TAINT_ENGINE"] = args.taint_engine
 
     project_dir = Path(args.project_dir)
     gt_path = Path(args.ground_truth)

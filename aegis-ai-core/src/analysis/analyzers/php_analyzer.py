@@ -131,6 +131,9 @@ class PhpAnalyzer:
 
     def _traverse_tree(self, node: object, context: AnalysisContext) -> None:
         """递归遍历 Tree-sitter AST 节点，调用各规则的 visit。"""
+        start_point = getattr(node, "start_point", None)
+        if start_point is not None:
+            context._current_line = start_point[0] + 1
         for rule in self.rules:
             rule.visit(node, context)
         for child in getattr(node, "children", []):

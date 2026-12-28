@@ -134,6 +134,9 @@ class JavaAnalyzer:
             node: Tree-sitter Node
             context: AnalysisContext
         """
+        start_point = getattr(node, "start_point", None)
+        if start_point is not None:
+            context._current_line = start_point[0] + 1
         # 直接对当前节点调用所有规则
         for rule in self.rules:
             rule.visit(node, context)

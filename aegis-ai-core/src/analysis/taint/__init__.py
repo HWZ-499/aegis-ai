@@ -39,6 +39,7 @@ from .taint_graph import (
     TaintGraph,
     TaintNode,
     TaintPath,
+    resolve_taint_engine,
 )
 
 __all__ = [
@@ -49,6 +50,7 @@ __all__ = [
     "TaintPath",
     "NodeType",
     "EdgeType",
+    "resolve_taint_engine",
     # 注册表
     "SourcePattern",
     "SinkPattern",

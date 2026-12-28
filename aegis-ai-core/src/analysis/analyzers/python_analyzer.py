@@ -165,9 +165,11 @@ class PythonAnalyzer:
 
         # 5. 统一遍历 AST 节点
         for node in ast.walk(stdlib_tree):
+            context._current_line = int(getattr(node, "lineno", 0) or 0)
             for rule in self.rules:
                 # 规则内部自行判断关心哪些节点
                 rule.visit(node, context)
+        context._current_line = 0
 
         # 6. after_file 钩子（适合行级规则或需要全局视角的规则）
         for rule in self.rules:
@@ -255,6 +257,7 @@ class PythonAnalyzer:
                 try:
                     for node, stmt_span in _iter_ast_nodes_with_stmt_span(stdlib_tree):
                         context._current_node_span = stmt_span
+                        context._current_line = int(getattr(node, "lineno", 0) or (stmt_span[0] if stmt_span else 0))
                         for rule in self.rules:
                             prev_count = len(context._findings)
                             rule.visit(node, context)
@@ -263,6 +266,7 @@ class PythonAnalyzer:
                                 finding_spans.extend([stmt_span] * added)
                 finally:
                     context._current_node_span = None
+                    context._current_line = 0
                 for rule in self.rules:
                     prev_count = len(context._findings)
                     rule.after_file(context)
