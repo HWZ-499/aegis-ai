@@ -13,12 +13,71 @@ from __future__ import annotations
 
 import re
 from functools import lru_cache
+from importlib import resources
 from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
 import pydantic
 import yaml
 
 from .rule_schema import DslPattern, DslRule
+
+if TYPE_CHECKING:
+    from importlib.resources.abc import Traversable
+else:
+    Traversable = Any
+
+BUILTIN_DSL_RULES_PACKAGE = "src.analysis.rules.dsl"
+
+
+def _iter_traversable_yaml_files(root: Traversable) -> list[Traversable]:
+    """Recursively collect YAML rule resources from a Traversable package directory."""
+    collected: list[Traversable] = []
+    entries = sorted(root.iterdir(), key=lambda entry: entry.name)
+    for entry in entries:
+        if entry.is_dir():
+            collected.extend(_iter_traversable_yaml_files(entry))
+        elif entry.is_file() and entry.name.lower().endswith((".yml", ".yaml")):
+            collected.append(entry)
+    return collected
+
+
+@lru_cache(maxsize=1)
+def _load_builtin_dsl_rules_cached() -> tuple[DslRule, ...]:
+    """Load and validate all built-in DSL rules via importlib.resources (no __file__ paths)."""
+    package_root: Traversable | None = None
+    try:
+        package_root = resources.files(BUILTIN_DSL_RULES_PACKAGE)
+    except (ImportError, ModuleNotFoundError, FileNotFoundError):
+        try:
+            candidate = resources.files("src.analysis.rules").joinpath("dsl")
+            if candidate.is_dir():
+                package_root = candidate
+        except (ImportError, ModuleNotFoundError, FileNotFoundError):
+            package_root = None
+
+    if package_root is None:
+        return ()
+
+    rules: list[DslRule] = []
+    for resource in _iter_traversable_yaml_files(package_root):
+        try:
+            data = yaml.safe_load(resource.read_text(encoding="utf-8"))
+        except (yaml.YAMLError, OSError, UnicodeDecodeError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        try:
+            rule = DslRule.model_validate(data)
+        except pydantic.ValidationError:
+            continue
+        rules.append(rule)
+    return tuple(rules)
+
+
+def load_builtin_dsl_rules() -> tuple[DslRule, ...]:
+    """Return copies of all built-in DSL rules loaded via importlib.resources."""
+    return tuple(rule.model_copy(deep=True) for rule in _load_builtin_dsl_rules_cached())
 
 
 def _rule_file_versions(root: Path) -> tuple[tuple[str, int, int], ...]:
