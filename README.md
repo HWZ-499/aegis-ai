@@ -1,30 +1,14 @@
 # Aegis AI
 
-Aegis is a static analysis tool for code review. The VS Code extension flags code for inspection. A separate command-line tool compares findings before and after a Python code change. Both checks can run locally without a language model.
-
-Aegis 是一个辅助代码评审的开源项目。VS Code 插件在编辑器里标出值得复查的代码。对于 Python 项目，命令行工具还能对比改动前后的检查结果，帮助评审人区分新增告警和已有告警。基础检查无需接入大模型。
+Aegis is a VS Code extension and command-line tool for security code review. It runs static checks locally and highlights potential issues in the editor. You can use the scanner without a language model or connect one for optional fix suggestions.
 
 [VS Code Marketplace](https://marketplace.visualstudio.com/items?itemName=wen-zai.aegis-ai-security) · [Extension guide](aegis-vscode/README.md) · [Python core](aegis-ai-core/README.md) · [Local verification](docs/VERIFICATION_GUIDE.md)
 
-## What changed in this review?
-
-Suppose you add five lines of comments above a statement that triggered a warning. The warning moves from line 20 to line 25. Counting every unfamiliar line number as a new finding would give the reviewer the same work twice.
-
-The Python `aegis changes` command compares findings against a Git revision. It uses the rule and code context to match occurrences one at a time, so a line number change alone need not create a new finding.
-
-| Result | What to check |
-| --- | --- |
-| `new` | The current finding has no match in the base revision. Inspect the change and its context. |
-| `existing` | A matching finding was present before. Check whether the surrounding logic changed its impact. |
-| `no_longer_detected` | The previous finding has no current match. Verify the change before marking the issue as fixed. |
-
-Matching can miss a heavily rewritten statement. This comparison currently covers a subset of Python checks. It runs separately from the editor scan. See the [comparison code](aegis-ai-core/src/scanner/changes_scanner.py) and [test cases](aegis-ai-core/tests/test_changes_scanner.py).
-
-## Try it in VS Code
+## Quick start in VS Code
 
 1. Install Python 3.10–3.12 and the [Aegis extension](https://marketplace.visualstudio.com/items?itemName=wen-zai.aegis-ai-security).
-2. Open a file in a project you trust. Run `Aegis: Scan Current File` from the Command Palette.
-3. Open a diagnostic in the Problems panel. Read the flagged statement and its surrounding code before deciding whether to change it.
+2. Open a source file in a trusted project. In the Command Palette, run `Aegis: Scan Current File`.
+3. In the **Problems** panel, select a warning to jump to the relevant line. Review the code in context before making changes.
 
 The extension bundles the Python backend. Initial setup may download dependencies. You can also run `Aegis: Scan Workspace` or enable `aegisAI.scanOnSave`.
 
@@ -41,7 +25,15 @@ python -m src.scanner.cli src --format json
 aegis changes --repo .. --base HEAD
 ```
 
-The regular scan also supports HTML, Markdown and SARIF reports. For `aegis changes`, read the JSON `status` before interpreting the counts. `no_changes` and `out_of_scope` describe the input. A `partial` or `failed` comparison exits with code 2. A completed comparison can return 0 even when it reports new findings.
+The regular scan also supports HTML, Markdown and SARIF reports.
+
+### Comparing Python changes
+
+`aegis changes` compares the working tree with a Git revision. It groups findings into new, existing and no longer detected. The comparison covers a subset of Python checks. If a warning disappears, verify the fix in the code and tests.
+
+Check the JSON `status` before interpreting the counts. A `partial` or `failed` comparison exits with code 2. Exit code 0 can include new findings, no changes or files outside the supported scope.
+
+[Comparison logic](aegis-ai-core/src/scanner/changes_scanner.py) · [Test cases](aegis-ai-core/tests/test_changes_scanner.py)
 
 ## Coverage and limitations
 
