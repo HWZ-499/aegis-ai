@@ -12,7 +12,7 @@ from collections import defaultdict
 from pathlib import Path
 
 from ..base import AnalysisContext, SecurityRule
-from .dsl_engine import _load_rules_from_versions, _rule_file_versions, match_source
+from .dsl_engine import _load_rules_from_versions, _rule_file_versions, load_builtin_dsl_rules, match_source
 from .rule_schema import DslRule
 
 logger = logging.getLogger(__name__)
@@ -143,13 +143,16 @@ def load_dsl_rule_definitions(
     extra_dirs: list[Path] | None = None,
     allowed_root: Path | None = None,
 ) -> dict[str, tuple[DslRule, ...]]:
-    """Load all built-in and project DSL definitions in one filesystem pass."""
-    root = Path(__file__).resolve().parent.parent / "rules" / "dsl"
-    rule_dirs = [root, *_safe_extra_dirs(extra_dirs or [], allowed_root)]
-    file_versions = tuple(version for rule_dir in rule_dirs for version in _rule_file_versions(rule_dir))
+    """Load built-in DSL rules via importlib.resources and merge optional project rule directories."""
     grouped: defaultdict[str, list[DslRule]] = defaultdict(list)
-    for rule in _load_rules_from_versions(file_versions):
+    for rule in load_builtin_dsl_rules():
         grouped[rule.language].append(rule)
+
+    extra_rule_dirs = _safe_extra_dirs(extra_dirs or [], allowed_root)
+    if extra_rule_dirs:
+        file_versions = tuple(version for rule_dir in extra_rule_dirs for version in _rule_file_versions(rule_dir))
+        for rule in _load_rules_from_versions(file_versions):
+            grouped[rule.language].append(rule)
     return {language: tuple(rules) for language, rules in grouped.items()}
 
 

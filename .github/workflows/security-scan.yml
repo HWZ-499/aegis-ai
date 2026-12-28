@@ -30,6 +30,38 @@ jobs:
           python -m pip install -e ".[dev]"
           python -m pytest -q
 
+      - name: Verify wheel bundles and executes built-in DSL rules
+        if: matrix.python-version == '3.11'
+        run: |
+          python -m pip install build
+          python -m build --wheel aegis-ai-core --outdir /tmp/aegis-wheel-dist
+          python -m venv /tmp/aegis-wheel-venv
+          /tmp/aegis-wheel-venv/bin/python -m pip install /tmp/aegis-wheel-dist/aegis_ai_core-*.whl
+          SOURCE_DSL_COUNT=$(find aegis-ai-core/src/analysis/rules/dsl -type f \( -name '*.yaml' -o -name '*.yml' \) | wc -l)
+          (
+            cd /tmp
+            /tmp/aegis-wheel-venv/bin/python - "$SOURCE_DSL_COUNT" <<'PY'
+            import pathlib
+            import sys
+            from src.analysis.dsl.dsl_engine import load_builtin_dsl_rules
+            from src.analysis.rule_engine import analyze_source
+
+            expected = int(sys.argv[1])
+            rules = load_builtin_dsl_rules()
+            assert expected > 0, "Expected at least one source DSL rule file"
+            assert len(rules) == expected, f"Loaded {len(rules)} built-in DSL rules, expected {expected}"
+
+            sample = pathlib.Path("/tmp/wp6_dsl_only_routes.js")
+            sample.write_text("res.send(req.query.name);\n", encoding="utf-8")
+            ast_only = analyze_source(sample.read_text(encoding="utf-8"), sample, language="javascript", include_dsl=False)
+            with_dsl = analyze_source(sample.read_text(encoding="utf-8"), sample, language="javascript", include_dsl=True)
+            assert len(ast_only) == 0, f"Sample should be DSL-only, got AST findings: {ast_only}"
+            dsl_ids = [f.get("rule_id") for f in with_dsl]
+            assert "dsl.javascript.xss-response-send" in dsl_ids, f"Expected built-in DSL hit, got: {dsl_ids}"
+            print(f"[wheel-dsl-smoke] OK: {len(rules)} built-in DSL rules loaded and DSL-only scan matched {dsl_ids}")
+            PY
+          )
+
   # ── Code Quality Gate ────────────────────────────────────────
   quality:
     name: Lint & Type Check

@@ -77,9 +77,15 @@ aegis = "src.scanner.cli:main"
 aegis-lsp = "src.lsp.__main__:main"
 aegis-scan = "src.scanner.cli:main"
 
+[tool.setuptools]
+include-package-data = true
+
 [tool.setuptools.packages.find]
 where = ["."]
 include = ["src*"]
+
+[tool.setuptools.package-data]
+"src.analysis.rules.dsl" = ["*.yaml", "*.yml"]
 
 # ---------------------------------------------------------------------------
 # pytest
