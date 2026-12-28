@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import inspect
 import json
 import os
@@ -24,18 +25,12 @@ def _source_dsl_rule_names() -> set[str]:
 
 def _build_wheel(wheel_dir: Path) -> Path:
     wheel_dir.mkdir(parents=True, exist_ok=True)
+    cmd = [sys.executable, "-m", "pip", "wheel", "--no-deps"]
+    if importlib.util.find_spec("setuptools") is not None and importlib.util.find_spec("wheel") is not None:
+        cmd.append("--no-build-isolation")
+    cmd.extend([str(_core_root()), "-w", str(wheel_dir)])
     proc = subprocess.run(
-        [
-            sys.executable,
-            "-m",
-            "pip",
-            "wheel",
-            "--no-build-isolation",
-            "--no-deps",
-            str(_core_root()),
-            "-w",
-            str(wheel_dir),
-        ],
+        cmd,
         capture_output=True,
         text=True,
         check=False,
