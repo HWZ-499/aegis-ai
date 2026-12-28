@@ -16,6 +16,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 
+from .encoding_utils import byte_col_to_utf16_col
+
 if TYPE_CHECKING:
     from src.core.models import Finding
 
@@ -45,16 +47,18 @@ def make_related_location(
     }
 
 
-def tree_sitter_node_to_range(node: Any) -> dict[str, int]:
+def tree_sitter_node_to_range(node: Any, source: str | None = None) -> dict[str, Any]:
     """
-    从 Tree-sitter 节点提取 TDD 7.1 规定的精确定位字段。
+    从 Tree-sitter 节点提取 TDD 7.1 规定的精确定位字段（LSP UTF-16 列号约定）。
 
     用于 Finding 的 start_line / start_character / end_line / end_character，
-    IDE 可据此做字符级高亮。Tree-sitter 使用 0-based (row, column)。
+    IDE 可据此做字符级高亮。Tree-sitter 的 point[1] 是行内 UTF-8 字节列；
+    若传入 ``source`` 则立即换算为 LSP UTF-16 列号，否则附加内部标记由
+    ``AnalysisContext.add_finding`` 使用上下文源码统一换算。
 
     Returns:
-        含 start_line(1-based), start_character(0-based), end_line(1-based), end_character(0-based) 的字典；
-        若节点无 start_point/end_point 则返回空字典。
+        含 start_line(1-based), start_character(0-based UTF-16), end_line(1-based),
+        end_character(0-based UTF-16) 的字典；若节点无 start_point/end_point 则返回空字典。
     """
     if node is None:
         return {}
@@ -62,11 +66,28 @@ def tree_sitter_node_to_range(node: Any) -> dict[str, int]:
     end = getattr(node, "end_point", None)
     if start is None or end is None:
         return {}
+    start_line = start[0] + 1
+    end_line = end[0] + 1
+    start_col = start[1]
+    end_col = end[1]
+    if source is not None:
+        lines = source.splitlines()
+        if 1 <= start_line <= len(lines):
+            start_col = byte_col_to_utf16_col(lines[start_line - 1], start_col)
+        if 1 <= end_line <= len(lines):
+            end_col = byte_col_to_utf16_col(lines[end_line - 1], end_col)
+        return {
+            "start_line": start_line,
+            "start_character": start_col,
+            "end_line": end_line,
+            "end_character": end_col,
+        }
     return {
-        "start_line": start[0] + 1,
-        "start_character": start[1],
-        "end_line": end[0] + 1,
-        "end_character": end[1],
+        "start_line": start_line,
+        "start_character": start_col,
+        "end_line": end_line,
+        "end_character": end_col,
+        "_column_encoding": "utf8_byte",
     }
 
 
@@ -196,6 +217,19 @@ class AnalysisContext:
                 return
 
             finding = finding.copy()
+            col_encoding = finding.pop("_column_encoding", None)
+            if col_encoding == "utf8_byte":
+                source_text = self.extras.get("source")
+                if isinstance(source_text, str):
+                    source_lines = source_text.splitlines()
+                    s_line = finding.get("start_line")
+                    s_char = finding.get("start_character")
+                    if isinstance(s_line, int) and isinstance(s_char, int) and 1 <= s_line <= len(source_lines):
+                        finding["start_character"] = byte_col_to_utf16_col(source_lines[s_line - 1], s_char)
+                    e_line = finding.get("end_line")
+                    e_char = finding.get("end_character")
+                    if isinstance(e_line, int) and isinstance(e_char, int) and 1 <= e_line <= len(source_lines):
+                        finding["end_character"] = byte_col_to_utf16_col(source_lines[e_line - 1], e_char)
             finding.setdefault("file", str(self.file_path))
             finding.setdefault("file_path", str(self.file_path))
             finding.setdefault("language", self.language)

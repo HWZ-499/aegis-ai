@@ -14,6 +14,15 @@ from .analysis_context import (
     tree_sitter_node_to_range,
 )
 from .dataflow_tracker import DataFlowTracker, TaintLevel, TaintSource, VariableInfo
+from .encoding_utils import (
+    byte_col_to_char_col,
+    byte_col_to_utf16_col,
+    byte_offset_to_char_offset,
+    char_col_to_utf16_col,
+    line_utf16_length,
+    slice_utf8_bytes,
+    utf16_col_to_char_col,
+)
 from .file_context import is_likely_seed_or_migration
 from .security_rule import SecurityRule, safe_find_paths
 from .user_input_detector import is_user_input_expr, is_user_input_node
@@ -31,4 +40,11 @@ __all__ = [
     "is_user_input_node",
     "is_user_input_expr",
     "is_likely_seed_or_migration",
+    "byte_col_to_char_col",
+    "byte_col_to_utf16_col",
+    "byte_offset_to_char_offset",
+    "char_col_to_utf16_col",
+    "line_utf16_length",
+    "slice_utf8_bytes",
+    "utf16_col_to_char_col",
 ]
