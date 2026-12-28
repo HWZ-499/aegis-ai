@@ -372,7 +372,8 @@ def _finding_matches_selected_location(
     cand_sc, cand_ec = _finding_char_span(candidate, source_lines)
     targ_sc, targ_ec = _finding_char_span(target_finding, source_lines)
     if targ_s_line == targ_e_line and (targ_sc is None or targ_ec is None):
-        return cand_s_line == targ_s_line
+        cand_line = int(candidate.get("line") or cand_s_line)
+        return cand_s_line == targ_s_line or cand_line == targ_s_line
     if cand_e_line < targ_s_line or cand_s_line > targ_e_line:
         return False
     if cand_sc is not None and cand_ec is not None and targ_sc is not None and targ_ec is not None:

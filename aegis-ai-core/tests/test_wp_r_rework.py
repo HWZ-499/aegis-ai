@@ -627,3 +627,29 @@ def test_wpr_fix_validator_preserves_python_sibling_on_closing_line_of_multiline
         f"Valid fix on closing-line sibling rejected: {valid_second.rejection_reason}"
     )
     assert valid_second.updated_source == "import os\nos.system(\n    input()\n); print(input())\n"
+
+
+def test_wpr_fix_validator_accepts_python_sink_on_continuation_line_of_larger_statement() -> None:
+    """PR #18 Codex: sink on a continuation line of a larger statement must keep its own node span."""
+    source = "import os\nvalues = [\n    os.system(input())\n]\n"
+    findings = analyze_source(source, "list_sink.py", language="python")
+    rce_findings = [f for f in findings if str(f.get("type") or "").upper() == "RCE_COMMAND_EXEC"]
+    assert rce_findings, f"Expected RCE finding on line 3, got: {findings}"
+    finding = rce_findings[0]
+    assert finding.get("line") == 3
+
+    col_start = len("    ")
+    col_end = len("    os.system(input())")
+    valid = validate_applicable_fix(
+        source=source,
+        file_path="list_sink.py",
+        language="python",
+        finding=finding,
+        replacement_code="print(input())",
+        start_line=3,
+        start_character=col_start,
+        end_line=3,
+        end_character=col_end,
+    )
+    assert valid.applicable is True, f"Valid continuation-line sink fix rejected: {valid.rejection_reason}"
+    assert valid.updated_source == "import os\nvalues = [\n    print(input())\n]\n"

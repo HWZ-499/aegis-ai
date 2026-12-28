@@ -260,7 +260,7 @@ class AnalysisContext:
                 and self._current_finding_span is not None
             ):
                 fs_line, fs_byte_col, fe_line, fe_byte_col = self._current_finding_span
-                if line == 0 or fs_line <= line <= fe_line:
+                if line == 0 or fs_line == line:
                     source_text = self.extras.get("source")
                     if isinstance(source_text, str):
                         source_lines = split_source_lines(
