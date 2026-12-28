@@ -332,11 +332,17 @@
     "typescript": "^5.3.0"
   },
   "overrides": {
-    "brace-expansion": "5.0.8",
-    "fast-uri": "4.1.1",
+    "brace-expansion": ">=5.0.12",
+    "css-what": ">=8.0.1",
+    "domutils": ">=4.0.3",
+    "fast-uri": ">=4.1.2",
+    "glob": ">=14.0.6",
+    "minimatch": ">=11.0.8",
+    "parse5": ">=8.1.1",
+    "semver": ">=7.8.6",
     "mocha": {
-      "diff": "8.0.3",
-      "serialize-javascript": "7.0.5"
+      "diff": ">=8.0.3",
+      "serialize-javascript": ">=7.0.6"
     }
   }
 }
