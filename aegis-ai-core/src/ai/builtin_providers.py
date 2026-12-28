@@ -51,4 +51,8 @@ def build_default_gateway(config: AIProviderConfig) -> LLMGateway:
             default_model=provider_model("custom", "AI_MODEL", "gpt-4o-mini"),
         ),
     ]
-    return LLMGateway(providers, fallback_order=config.fallback_order)
+    return LLMGateway(
+        providers,
+        fallback_order=config.fallback_order,
+        allow_cloud_fallback=config.allow_cloud_fallback,
+    )

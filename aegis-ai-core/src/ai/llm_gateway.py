@@ -9,6 +9,8 @@ from typing import Any, Protocol, cast, runtime_checkable
 
 logger = logging.getLogger(__name__)
 
+LOCAL_PROVIDERS: frozenset[str] = frozenset({"ollama"})
+
 
 class LLMProviderError(RuntimeError):
     """Raised when a provider cannot complete a generation request."""
@@ -184,13 +186,21 @@ class LLMGateway:
         self,
         providers: Iterable[LLMProvider] | None = None,
         fallback_order: list[str] | None = None,
+        *,
+        allow_cloud_fallback: bool = False,
     ) -> None:
         self._providers: dict[str, LLMProvider] = {}
         self._fallback_order: list[str] = []
+        self._allow_cloud_fallback: bool = allow_cloud_fallback
         for provider in providers or []:
             self.register_provider(provider)
         if fallback_order is not None:
             self._fallback_order = [name for name in fallback_order if name in self._providers]
+
+    @property
+    def allow_cloud_fallback(self) -> bool:
+        """Whether local providers may fall back to cloud/remote providers."""
+        return self._allow_cloud_fallback
 
     @property
     def fallback_order(self) -> list[str]:
@@ -220,13 +230,20 @@ class LLMGateway:
         self,
         preferred_provider: str | None,
         fallback_order: list[str] | None,
+        *,
+        allow_cloud_fallback: bool,
     ) -> list[str]:
+        preferred_normalized = (preferred_provider or "").strip().lower()
+        block_cloud = preferred_normalized in LOCAL_PROVIDERS and not allow_cloud_fallback
         names: list[str] = []
         for name in [preferred_provider, *(fallback_order or self._fallback_order)]:
             if not name or name in names:
                 continue
-            if name in self._providers:
-                names.append(name)
+            if name not in self._providers:
+                continue
+            if block_cloud and name.strip().lower() not in LOCAL_PROVIDERS:
+                continue
+            names.append(name)
         return names
 
     def generate(
@@ -235,16 +252,30 @@ class LLMGateway:
         *,
         preferred_provider: str | None = None,
         fallback_order: list[str] | None = None,
+        allow_cloud_fallback: bool | None = None,
     ) -> LLMResponse:
         """Generate using the preferred provider, then fall back in order."""
+        effective_allow_cloud = self._allow_cloud_fallback if allow_cloud_fallback is None else allow_cloud_fallback
         errors: list[str] = []
-        for name in self._ordered_provider_names(preferred_provider, fallback_order):
+        ordered = self._ordered_provider_names(
+            preferred_provider,
+            fallback_order,
+            allow_cloud_fallback=effective_allow_cloud,
+        )
+        for name in ordered:
             provider = self._providers[name]
             if not provider.is_configured():
                 errors.append(f"{name}(not_configured): not configured")
                 continue
             try:
-                return provider.generate(request)
+                response = provider.generate(request)
+                if preferred_provider and response.provider != preferred_provider:
+                    logger.warning(
+                        "LLM fallback succeeded: preferred provider '%s' failed, actual provider used is '%s'",
+                        preferred_provider,
+                        response.provider,
+                    )
+                return response
             except Exception as exc:  # Boundary: third-party provider plugins must not block fallback.
                 if isinstance(exc, LLMProviderError):
                     message = f"{name}({exc.error_code}): {exc}"
