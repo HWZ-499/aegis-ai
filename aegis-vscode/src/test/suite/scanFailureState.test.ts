@@ -4,6 +4,7 @@ import {
   normalizeScanFailureMessage,
   ScanFailureState,
   scanFailureViewMessage,
+  statusBarTextForIncompleteScan,
 } from "../../scanFailureState";
 
 suite("scanFailureState", () => {
@@ -43,5 +44,27 @@ suite("scanFailureState", () => {
 
     state.clearForScan("file:///workspace/demo.py");
     assert.strictEqual(state.getForUri("file:///workspace/demo.py"), undefined);
+  });
+
+  test("formats incomplete scan status bar text and tracks timeout reason", () => {
+    const state = new ScanFailureState();
+    const timedOutUri = "file:///workspace/slow.py";
+
+    state.record({
+      uri: timedOutUri,
+      status: "timeout",
+      reason: "timeout",
+      message: "Scan timed out after 30s",
+      stale: true,
+    });
+
+    assert.strictEqual(state.getForUri(timedOutUri), "Scan timed out after 30s");
+    const detail = state.getDetailForUri(timedOutUri);
+    assert.strictEqual(detail?.reason, "timeout");
+    assert.strictEqual(detail?.stale, true);
+    assert.strictEqual(
+      statusBarTextForIncompleteScan(detail?.reason),
+      "$(warning) Aegis：扫描未完成",
+    );
   });
 });

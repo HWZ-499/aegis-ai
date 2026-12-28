@@ -39,7 +39,13 @@ import {
 import { findAegisCommentBlock } from "./commentCommands";
 import { showReport } from "./reportWebview";
 import { FixPreviewProvider } from "./fixPreviewProvider";
-import { ScanFailureState, scanFailureViewMessage } from "./scanFailureState";
+import {
+  ScanFailure,
+  ScanFailureState,
+  scanFailureViewMessage,
+  statusBarTextForIncompleteScan,
+  statusBarTooltipForIncompleteScan,
+} from "./scanFailureState";
 import { WorkspaceScanProgress } from "./workspaceScanProgress";
 import { createLanguageClientOptions } from "./languageClientOptions";
 import { showTaintPathPanel, disposeTaintPathPanel, TaintPathData } from "./taintPathWebview";
@@ -57,6 +63,8 @@ const NOTIFICATION_SCAN_START = "aegis/scanStart";
 const NOTIFICATION_SCAN_END = "aegis/scanEnd";
 /** Python server sends `aegis/scanError` on scan failure */
 const NOTIFICATION_SCAN_ERROR = "aegis/scanError";
+/** Python server sends `aegis/scanIncomplete` on scan timeout or failure */
+const NOTIFICATION_SCAN_INCOMPLETE = "aegis/scanIncomplete";
 /** Workspace scan progress notification */
 const NOTIFICATION_SCAN_PROGRESS = "aegis/scanProgress";
 
@@ -166,7 +174,12 @@ function codeForLineReplacement(
  * @param {AegisStatus} status - Current status
  * @param {number} [issueCount] - Issue count (only used for `issues` status)
  */
-function updateStatusBar(status: AegisStatus, issueCount?: number, failureMessage?: string): void {
+function updateStatusBar(
+  status: AegisStatus,
+  issueCount?: number,
+  failureMessage?: string,
+  failureReason?: string,
+): void {
   if (!statusBar) return;
 
   switch (status) {
@@ -198,8 +211,8 @@ function updateStatusBar(status: AegisStatus, issueCount?: number, failureMessag
       statusBar.backgroundColor = undefined;
       break;
     case "error":
-      statusBar.text = "$(error) Aegis: Scan failed";
-      statusBar.tooltip = `Aegis AI could not scan this file: ${failureMessage ?? "unknown error"}\n\nClick to open Aegis logs.`;
+      statusBar.text = statusBarTextForIncompleteScan(failureReason);
+      statusBar.tooltip = statusBarTooltipForIncompleteScan(failureMessage, failureReason);
       statusBar.command = "aegisAI.showOutput";
       statusBar.backgroundColor = undefined;
       break;
@@ -218,9 +231,9 @@ function refreshStatusBarFromDiagnostics(): void {
   }
 
   const uri: Uri = activeEditor.document.uri;
-  const scanFailure = scanFailures.getForUri(uri.toString());
+  const scanFailure = scanFailures.getDetailForUri(uri.toString());
   if (scanFailure) {
-    updateStatusBar("error", undefined, scanFailure);
+    updateStatusBar("error", undefined, scanFailure.message, scanFailure.reason);
     return;
   }
   const allDiags = languages.getDiagnostics(uri);
@@ -908,10 +921,31 @@ export async function activate(context: ExtensionContext): Promise<void> {
         updateStatusBar("scanning");
       });
 
+      const handleIncompleteScan = (params?: ScanFailure): void => {
+        const failureMessage = scanFailures.record(params ?? {});
+        refreshFindingsFailureMessage();
+        const activeUri = window.activeTextEditor?.document.uri.toString();
+        if (!params?.uri || !activeUri || params.uri === activeUri) {
+          updateStatusBar("error", undefined, failureMessage, params?.reason);
+        }
+        outputChannel.appendLine(
+          `[Aegis] Scan incomplete (${params?.reason ?? "error"}): ${failureMessage} (${params?.uri ?? ""})`
+        );
+      };
+
       // ── Listen for custom LSP notification: scan end ─────────────────────────────────
       client!.onNotification(
         NOTIFICATION_SCAN_END,
-        (params: { uri?: string; issueCount?: number }) => {
+        (params: { uri?: string; issueCount?: number; status?: string }) => {
+          if (params?.status && params.status !== "complete") {
+            handleIncompleteScan({
+              uri: params.uri,
+              status: params.status === "timeout" ? "timeout" : "failed",
+              reason: params.status,
+              message: `Scan finished with status ${params.status}`,
+            });
+            return;
+          }
           scanFailures.clearForScan(params?.uri);
           refreshFindingsFailureMessage();
           if (typeof params?.issueCount === "number") {
@@ -927,18 +961,9 @@ export async function activate(context: ExtensionContext): Promise<void> {
         }
       );
 
-      // ── Listen for custom LSP notification: scan error ───────────────────────────
-      client!.onNotification(
-        NOTIFICATION_SCAN_ERROR,
-        (params: { uri?: string; message?: string }) => {
-          const failureMessage = scanFailures.record(params ?? {});
-          refreshFindingsFailureMessage();
-          updateStatusBar("error", undefined, failureMessage);
-          outputChannel.appendLine(
-            `[Aegis] Scan error: ${failureMessage} (${params?.uri ?? ""})`
-          );
-        }
-      );
+      // ── Listen for custom LSP notifications: scan incomplete / error ──────────────
+      client!.onNotification(NOTIFICATION_SCAN_INCOMPLETE, handleIncompleteScan);
+      client!.onNotification(NOTIFICATION_SCAN_ERROR, handleIncompleteScan);
 
       // ── Listen for custom LSP notification: workspace scan progress ──────────────
       client!.onNotification(
