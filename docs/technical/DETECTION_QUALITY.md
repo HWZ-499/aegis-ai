@@ -27,7 +27,7 @@
 在 **aegis-ai-core** 目录下执行：
 
 ```powershell
-cd c:\Users\HT341\aegis-ai\aegis-ai-core
+cd <repo-root>/aegis-ai-core
 
 # 跑自建 TP/TN 用例和完整规则样本矩阵
 python scripts/benchmark/run_benchmark_report.py
@@ -192,7 +192,7 @@ ground-truth 基准覆盖。
 DVWA 当前复评命令（在 `aegis-ai-core` 下）：
 
 ```powershell
-cd c:\Users\HT341\aegis-ai\aegis-ai-core
+cd <repo-root>/aegis-ai-core
 python scripts/benchmark/evaluate_project.py --project-dir real_world_targets/DVWA --ground-truth scripts/data/ground_truth_dvwa.json --require-clean --thresholds scripts/data/o10_stable_thresholds.json
 ```
 

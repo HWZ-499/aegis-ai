@@ -1,17 +1,51 @@
 # Aegis AI 产品验证指南
 
-本文说明如何从**自动化测试**、**命令行扫描**、**报告内容**、**LSP/IDE** 和**可选 PoC** 等维度验证当前产品行为，确保 TDD 落地功能可被复现与回归。
+本文说明如何从**自动化测试**、**安全契约与策略**、**命令行扫描**、**报告内容**、**LSP/IDE** 和**可选 PoC** 等维度验证当前产品行为，确保 TDD 落地功能可被复现与回归。
+
+---
+
+## 零、安全契约与策略（必读）
+
+### 1. 统一状态模型与 CLI 退出码约定
+
+所有扫描结果均带有显式 `status` 字段（`complete` / `partial` / `failed` / `timeout`）。**仅 `complete` 状态才允许写入缓存或被视为“干净”**；任何超时、语法解析失败、运行异常或 Git 失败都禁止静默降级为“0 个发现”或“无改动”。
+
+| 退出码 | 含义 |
+|---:|---|
+| `0` | 扫描完整（`status=complete`）且无发现（或在完整扫描下显式指定 `--no-fail-on-findings`） |
+| `1` | 扫描完整（`status=complete`）且存在至少一条发现 |
+| `2` | 扫描未完成或出错（`partial` / `failed` / `timeout`，无论是否已有部分发现） |
+
+### 2. 不可信仓库策略
+
+被扫描仓库内的任何文件与配置（`.env`、`.gitattributes`、仓库本地 Git 配置、规则文件等）均视为不可信输入，**不得改写网络目的地，也不得触发任意命令执行**：
+
+- 增量变更收集（`src/scanner/git_changes.py`）对基线侧仅使用 `git ls-tree -r -l -z` + `git cat-file --batch`（不带 `--filters`/`--textconv`），工作区侧由 Python 直接读取常规文件（不跟随符号链接），所有 Git 调用统一附加 `-c core.fsmonitor=false --no-optional-locks`，避免执行 `.gitattributes` clean filter 或仓库本地 hook。
+- 工作区 `.env` 文件一律不得覆盖 AI 端点、提供商或密钥配置。
+
+### 3. AI 数据外发策略
+
+- AI 提供商端点与密钥仅允许来自：用户级配置文件、VS Code 用户级设置、或 Aegis 进程启动时已有的环境变量。
+- 工作区 `.env` 与工作区级设置不得覆盖 `provider` / `base_url` / `api_key`（仅白名单放行非敏感配置项；VS Code 如需使用工作区级端点，必须满足 Workspace Trust 并经首次弹窗展示完整主机名确认后生效）。
+- 本地模型（如 `ollama`）失败时**默认禁止自动回退到云端提供商**：AI 复核状态记为 `failed`，静态扫描结果照常输出并明确标注“AI 复核未执行”。
+- 仅在显式开启 `AI_ALLOW_CLOUD_FALLBACK=true`（`allow_cloud_fallback=True`）时才允许跨“本地 → 云端”边界回退，并在日志与输出中写明实际使用的提供商。
+
+### 4. C/C++ 修复已禁用与安全修复门禁
+
+- **C/C++**：已关闭 CLI 与 VS Code 扩展的一键应用修复，仅以文本形式展示修复建议。
+- **示例/模板修复**：标记为不可应用（仅展示），不再提供整行替换编辑。
+- **保留的可应用修复**必须同时满足四条校验不变量：① 精确匹配 AST 节点字符范围（禁止整行覆盖）；② 替换后重新解析无语法错误；③ 按当前生效规则配置（含自定义规则目录）复扫后原选中发现确实消失；④ 未引入任何新增发现。
 
 ---
 
 ## 一、自动化测试（推荐先跑）
 
-在 **aegis-ai-core** 目录下执行。用于验证规则引擎、LSP 转换、Finding 结构等核心逻辑。
+在 **aegis-ai-core** 目录下执行。用于验证规则引擎、LSP 转换、Finding 结构及安全契约回归门禁。
 
-### 1. 核心测试（不依赖 ChromaDB / 外部服务）
+### 1. 核心测试与缺陷回归门禁（WP1–WP8 / WP-R）
 
 ```powershell
-cd c:\Users\HT341\aegis-ai\aegis-ai-core
+cd <repo-root>/aegis-ai-core
 
 # LSP、NoSQL、AST 规则、Finding 转换与 version 校验
 python -m pytest tests/test_lsp_server.py tests/test_nosql_rule.py tests/test_ast_rules.py -v
@@ -21,6 +55,9 @@ python -m pytest tests/test_phase2_taint.py tests/test_nosql_dataflow.py -v
 
 # 多语言规则、核心能力
 python -m pytest tests/test_multi_language.py tests/test_core_features.py -v
+
+# WP1-WP8 与 WP-R 安全缺陷回归门禁（与默认 CI 对齐）
+python -m pytest tests/test_lsp_server.py tests/test_ai_provider.py tests/test_llm_gateway.py tests/test_incremental_scanner.py tests/test_git_changes.py tests/test_changes_scanner.py tests/test_wheel_dsl_rules.py tests/test_wp7_safe_fixes.py tests/test_wp8_multibyte_incremental.py tests/test_wp_r_rework.py tests/test_section10_docs_and_ci_gate.py -k "wp1 or wp2 or wp3 or wp4 or wp5 or wp6 or wp7 or wp8 or wpr or section10" -v
 ```
 
 若部分测试依赖 `sentence_transformers` 等可选库，可排除对应文件再跑，例如：
@@ -40,7 +77,7 @@ python -m pytest tests/ -v --ignore=tests/test_embedding_models.py
 ### 1. 扫描当前仓库（aegis-ai-core 自身）
 
 ```powershell
-cd c:\Users\HT341\aegis-ai\aegis-ai-core
+cd <repo-root>/aegis-ai-core
 
 # 默认 HTML，输出到 reports/ 目录
 python -m src.scanner.cli . --engine new -o reports/self-scan.html -v
@@ -58,7 +95,7 @@ python -m src.scanner.cli . --engine new --format json -o reports/self-scan.json
 
 | 项目 | 说明 | 克隆与扫描示例 |
 |------|------|----------------|
-| **NodeGoat** | OWASP 故意漏洞，NoSQL/XSS 等 | `git clone --depth 1 https://github.com/OWASP/NodeGoat.git` 后 `python -m src.scanner.cli C:\NodeGoat --engine new -o reports/nodegoat-report.html -v` |
+| **NodeGoat** | OWASP 故意漏洞，NoSQL/XSS 等 | `git clone --depth 1 https://github.com/OWASP/NodeGoat.git` 后 `python -m src.scanner.cli <nodegoat-dir> --engine new -o reports/nodegoat-report.html -v` |
 | **vulnerable-nodejs-express-mysql** | 小型 Express+MySQL 故意漏洞 | 克隆后 `python -m src.scanner.cli <路径> --engine new -o reports/vuln-express-report.html -v` |
 | **Juice Shop** | OWASP 旗舰故意漏洞，体量大 | 克隆后 `python -m src.scanner.cli <路径> --engine new -o reports/juice-shop-report.html -v` |
 
@@ -85,10 +122,10 @@ python -m src.scanner.cli . --engine new --format json -o reports/self-scan.json
 1. **扫 NodeGoat（或你已克隆的其它故意漏洞项目）**
    - 在 **aegis-ai-core** 目录下执行（命令见上文 **二、2. 使用故意漏洞项目**）：
    ```powershell
-   cd c:\Users\HT341\aegis-ai\aegis-ai-core
-   python -m src.scanner.cli C:\NodeGoat --engine new -o reports/nodegoat-report.html -v
+   cd <repo-root>/aegis-ai-core
+   python -m src.scanner.cli <nodegoat-dir> --engine new -o reports/nodegoat-report.html -v
    ```
-   - 若 NodeGoat 不在 `C:\NodeGoat`，把路径改成你的实际路径。
+   - 将 `<nodegoat-dir>` 替换为你本机克隆 NodeGoat 的实际路径。
 
 2. **打开报告**
    - 用浏览器打开 `aegis-ai-core\reports\nodegoat-report.html`。
@@ -201,13 +238,13 @@ CI 中 `.github/workflows/security-scan.yml` 会严格解析和检查生成的
 - 在新窗口里：**文件 → 首选项 → 设置**（或 `Ctrl+,`），搜索 **`aegis`**。  
 - 找到 **Aegis AI Security Scanner** 相关配置：  
   - **`aegisAI.serverCwd`**：填 **aegis-ai-core 的绝对路径**，例如：  
-    `C:\Users\HT341\aegis-ai\aegis-ai-core`  
+    `<repo-root>/aegis-ai-core`  
   - **`aegisAI.pythonPath`**：若你平时用 `python` 就能跑，可保持默认 `python`；若是 `py` 或完整路径，改成对应值。  
 - 保存设置后，可 **重新加载窗口**（命令面板里搜「Reload Window」）让扩展用新配置启动 LSP。
 
 #### 步骤 4：打开一份「故意含漏洞」的文件
 
-- 在左侧 **把 NodeGoat 加进工作区**：**文件 → 将文件夹添加到工作区**，选你克隆的 NodeGoat 目录（例如 `C:\NodeGoat`）。  
+- 在左侧 **把 NodeGoat 加进工作区**：**文件 → 将文件夹添加到工作区**，选你克隆的 NodeGoat 目录（例如 `<nodegoat-dir>`）。  
 - 在 NodeGoat 里打开一个会被 Aegis 报问题的 JS 文件，例如：  
   - **NoSQL 注入**：`routes/users.js` 或 `routes/allocations.js` 里含有 `req.body` / `req.query` 直接进 `find`、`findOne`、`update` 等调用的文件。  
 - **保存文件**（`Ctrl+S`）或**直接编辑**：LSP 会在「打开时」「保存时」以及**编辑时（输入停止约 0.4 秒后，M2 防抖）**更新诊断。
@@ -232,7 +269,7 @@ CI 中 `.github/workflows/security-scan.yml` 会严格解析和检查生成的
 **2. 或直接配死 serverCwd（只开 NodeGoat 时也有效）**  
 - **文件 → 首选项 → 设置**，搜索 **aegis**；  
 - 找到 **Aegis AI Security Scanner: Server Cwd**，填：  
-  `C:\Users\HT341\aegis-ai\aegis-ai-core`  
+  `<repo-root>/aegis-ai-core`  
   （按你本机实际路径改）。  
 - 保存后 **重新加载窗口**（命令面板输入 `Reload Window` 执行）。
 
@@ -262,7 +299,7 @@ CI 中 `.github/workflows/security-scan.yml` 会严格解析和检查生成的
 若暂时不装扩展，只想确认 LSP 进程能启动、不崩溃：
 
 ```powershell
-cd c:\Users\HT341\aegis-ai\aegis-ai-core
+cd <repo-root>/aegis-ai-core
 python -m src.lsp
 ```
 
@@ -274,7 +311,7 @@ python -m src.lsp
 不打开 Cursor/VS Code 也能验证「LSP 收到 didOpen 后能否正确发布诊断」：
 
 ```powershell
-cd c:\Users\HT341\aegis-ai\aegis-ai-core
+cd <repo-root>/aegis-ai-core
 python -m pytest tests/test_lsp_e2e.py -v
 ```
 
@@ -306,7 +343,7 @@ python -m pytest tests/test_lsp_e2e.py -v
 #### 步骤 1：启动守护进程
 
 ```powershell
-cd c:\Users\HT341\aegis-ai\aegis-ai-core
+cd <repo-root>/aegis-ai-core
 python -m src.worker_daemon --port 8765 --max-requests 5 --max-memory-mb 512
 ```
 
@@ -318,7 +355,7 @@ python -m src.worker_daemon --port 8765 --max-requests 5 --max-memory-mb 512
 新建一个临时脚本或直接用 PowerShell 发 HTTP 不行（当前守护进程是**裸 TCP**，不是 HTTP）。用 Python 发最简单，例如在**另一个终端**执行：
 
 ```powershell
-cd c:\Users\HT341\aegis-ai\aegis-ai-core
+cd <repo-root>/aegis-ai-core
 python -c "
 import socket, json
 s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -348,7 +385,7 @@ s.close()
 #### PoC 1：内联与坐标地狱
 
 ```powershell
-cd c:\Users\HT341\aegis-ai\aegis-ai-core
+cd <repo-root>/aegis-ai-core
 python scripts/poc1_inline_coordinate_hell.py
 ```
 
@@ -358,7 +395,7 @@ python scripts/poc1_inline_coordinate_hell.py
 #### PoC 2：多进程启动延迟
 
 ```powershell
-cd c:\Users\HT341\aegis-ai\aegis-ai-core
+cd <repo-root>/aegis-ai-core
 python scripts/poc2_multiprocessing_latency.py
 ```
 
