@@ -372,6 +372,10 @@ class AIAnalysisResult:
     fix_end_line: int | None = field(default=None)  # 建议替换的结束行
     error_code: str | None = field(default=None)  # 结构化错误码（用于 UI 反馈）
     error_message: str | None = field(default=None)  # 可直接展示给用户的错误描述
+    status: str = field(default="complete")  # complete / failed / skipped
+    provider_used: str | None = field(default=None)  # 实际执行推理的提供商名称
+    fallback_used: bool = field(default=False)  # 是否发生了提供商回退
+    review_note: str | None = field(default=None)  # 例如失败时的「AI 复核未执行」
 
 
 def build_local_fix_analysis(
@@ -465,6 +469,7 @@ class AIAnalyzer:
         model: str | None = None,
         enabled: bool = True,
         llm_gateway: LLMGateway | None = None,
+        allow_cloud_fallback: bool | None = None,
     ) -> None:
         """
         初始化 AI 分析器。
@@ -475,6 +480,7 @@ class AIAnalyzer:
             model: 模型名称（覆盖各提供商的默认模型）
             enabled: 是否启用 AI 分析
             llm_gateway: 可选的外部 provider gateway，用于测试或注册自定义 provider
+            allow_cloud_fallback: 是否显式允许本地模型失败时回退到云端提供商（默认 False）
 
         提供商选择（按优先级）：
             - 设置 AI_PROVIDER=ollama + 可选 OLLAMA_BASE_URL → 使用本地 Ollama（免费、保护隐私）
@@ -482,10 +488,16 @@ class AIAnalyzer:
             - 设置 AI_PROVIDER=deepseek + DEEPSEEK_API_KEY → 使用 DeepSeek（默认）
             - 设置 AI_PROVIDER=custom + AI_BASE_URL + AI_API_KEY → 使用自定义兼容端点
         """
-        self.provider_config = AIProviderConfig.from_sources(api_key, api_base, model)
+        self.provider_config = AIProviderConfig.from_sources(
+            api_key,
+            api_base,
+            model,
+            allow_cloud_fallback=allow_cloud_fallback,
+        )
         self.provider, self.api_key, self.api_base, self.model = self.provider_config.as_tuple()
         self._model_override = model
         self._fallback_order = self.provider_config.fallback_order
+        self.allow_cloud_fallback = self.provider_config.allow_cloud_fallback
         self.llm_gateway = llm_gateway or self._build_default_gateway(self.provider_config)
         self.enabled = enabled and self.llm_gateway.has_configured_provider([self.provider])
 
@@ -671,6 +683,8 @@ class AIAnalyzer:
             explanation="未进行 AI 分析，建议人工审查。",
             fix_suggestion=None,
             requires_review=True,
+            status="skipped",
+            review_note="AI 复核未执行",
         )
 
     def _error_analysis(
@@ -684,11 +698,14 @@ class AIAnalyzer:
         fixed_code: str | None = None,
     ) -> AIAnalysisResult:
         """生成带结构化错误码的结果，供 UI 给出明确反馈。"""
+        base_explanation = explanation or error_message
+        if "AI 复核未执行" not in base_explanation:
+            base_explanation = f"AI 复核未执行：{base_explanation}"
         return AIAnalysisResult(
             is_true_positive=True,
             confidence=0.0,
             risk_level=finding.get("severity", "Medium"),
-            explanation=explanation or error_message,
+            explanation=base_explanation,
             fix_suggestion=fix_suggestion,
             requires_review=True,
             fixed_code=fixed_code,
@@ -696,6 +713,10 @@ class AIAnalyzer:
             fix_end_line=finding.get("end_line"),
             error_code=error_code,
             error_message=error_message,
+            status="failed",
+            provider_used=None,
+            fallback_used=False,
+            review_note="AI 复核未执行",
         )
 
     def _call_ai_analysis(
@@ -737,8 +758,25 @@ class AIAnalyzer:
                 ),
                 preferred_provider=self.provider,
                 fallback_order=self._fallback_order,
+                allow_cloud_fallback=self.allow_cloud_fallback,
             )
-            return self._parse_ai_response(response.content, finding)
+            result = self._parse_ai_response(response.content, finding)
+            result.provider_used = response.provider
+            result.fallback_used = response.provider != self.provider
+            if result.status != "failed":
+                result.status = "complete"
+            if result.fallback_used:
+                logger.warning(
+                    "AI review fell back from '%s' to '%s' (model=%s)",
+                    self.provider,
+                    response.provider,
+                    response.model,
+                )
+                provider_tag = f"[AI 提供商: {response.provider}]"
+                if provider_tag not in result.explanation:
+                    result.explanation = f"{result.explanation} {provider_tag}".strip()
+                result.review_note = f"实际使用提供商: {response.provider}"
+            return result
 
         except AllProvidersFailedError as e:
             logger.warning("AI provider gateway failed: %s", e)
@@ -939,6 +977,9 @@ class AIAnalyzer:
         total = len(results)
         true_positives = sum(1 for _, r in results if r.is_true_positive)
         needs_review = sum(1 for _, r in results if r.requires_review)
+        failed_count = sum(1 for _, r in results if r.status == "failed")
+        completed_count = sum(1 for _, r in results if r.status == "complete")
+        providers_used = sorted({r.provider_used for _, r in results if r.provider_used})
 
         # 按风险等级统计
         by_risk: dict[str, int] = {}
@@ -946,8 +987,23 @@ class AIAnalyzer:
             level = result.risk_level
             by_risk[level] = by_risk.get(level, 0) + 1
 
+        if failed_count > 0 and completed_count == 0:
+            ai_status = "failed"
+            note = "AI 复核未执行"
+        elif failed_count > 0:
+            ai_status = "partial"
+            note = "部分 AI 复核未执行"
+        else:
+            ai_status = "complete"
+            note = f"实际使用提供商: {', '.join(providers_used)}" if providers_used else ""
+
         return {
+            "status": ai_status,
+            "note": note,
             "total_analyzed": total,
+            "completed_count": completed_count,
+            "failed_count": failed_count,
+            "providers_used": providers_used,
             "true_positives": true_positives,
             "likely_false_positives": total - true_positives,
             "needs_manual_review": needs_review,

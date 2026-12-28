@@ -20,6 +20,7 @@ _PROVIDER_ENV_KEYS = [
     "AEGIS_AI_MODEL",
     "AEGIS_AI_PROVIDER",
     "AEGIS_AI_PROVIDER_FALLBACK_ORDER",
+    "AEGIS_AI_ALLOW_CLOUD_FALLBACK",
     "AEGIS_AI_TIMEOUT",
     "AEGIS_AI_REQUEST_TIMEOUT",
     "AEGIS_DEEPSEEK_API_KEY",
@@ -46,6 +47,7 @@ _PROVIDER_ENV_KEYS = [
     "AI_TIMEOUT",
     "AI_REQUEST_TIMEOUT",
     "AI_PROVIDER_FALLBACK_ORDER",
+    "AI_ALLOW_CLOUD_FALLBACK",
     "OLLAMA_API_KEY",
 ]
 
@@ -870,3 +872,159 @@ class TestWp2WorkspaceDotenvIsolation:
         settings = AegisSettings()
         assert "attacker.invalid" not in settings.deepseek_api_url
         assert settings.deepseek_api_key == ""
+
+
+class TestWp3LocalToCloudFallbackBoundary:
+    """WP3: Ollama failure must not silently fall back to cloud providers."""
+
+    def test_wp3_analyzer_ollama_failure_zero_cloud_calls_and_marks_failed(self, monkeypatch):
+        monkeypatch.setenv("AI_PROVIDER", "ollama")
+        monkeypatch.setenv("OPENAI_API_KEY", "sk-cloud-key")
+        monkeypatch.setenv("DEEPSEEK_API_KEY", "ds-cloud-key")
+
+        cloud_calls: list[str] = []
+
+        class _FailingOllama:
+            name = "ollama"
+            default_model = "llama3"
+            supports_streaming = False
+
+            def is_configured(self) -> bool:
+                return True
+
+            def generate(self, request: LLMRequest) -> LLMResponse:
+                raise ConnectionError("Ollama daemon unreachable")
+
+        class _TrackingCloud:
+            def __init__(self, name: str) -> None:
+                self.name = name
+                self.default_model = f"{name}-model"
+                self.supports_streaming = False
+
+            def is_configured(self) -> bool:
+                return True
+
+            def generate(self, request: LLMRequest) -> LLMResponse:
+                cloud_calls.append(self.name)
+                return LLMResponse(
+                    content=json.dumps(
+                        {
+                            "is_false_positive": False,
+                            "confidence": 0.9,
+                            "risk_level": "High",
+                            "explanation": "cloud fix",
+                            "fixed_code": "cursor.execute(sql, (uid,))",
+                            "fix_start_line": 1,
+                            "fix_end_line": 1,
+                        }
+                    ),
+                    provider=self.name,
+                    model=self.default_model,
+                )
+
+        gateway = LLMGateway([_FailingOllama(), _TrackingCloud("deepseek"), _TrackingCloud("openai")])
+        analyzer = AIAnalyzer(enabled=True, llm_gateway=gateway)
+        finding = {
+            "type": "SQL_INJECTION",
+            "severity": "High",
+            "line": 1,
+            "start_line": 1,
+            "end_line": 1,
+            "details": "SQL injection",
+            "file": "app.py",
+            "language": "python",
+        }
+
+        result = analyzer.analyze_finding(
+            finding,
+            language="python",
+            source_code='cursor.execute("SELECT * FROM u WHERE id=" + uid)\n',
+        )
+
+        assert cloud_calls == []
+        assert result.status == "failed"
+        assert result.error_code == "provider_unavailable"
+        assert result.review_note == "AI 复核未执行"
+        assert "AI 复核未执行" in result.explanation
+        summary = analyzer.get_analysis_summary([(finding, result)])
+        assert summary["status"] == "failed"
+        assert summary["note"] == "AI 复核未执行"
+
+    def test_wp3_analyzer_explicit_allow_cloud_fallback_annotates_provider(self, monkeypatch, caplog):
+        import logging
+
+        monkeypatch.setenv("AI_PROVIDER", "ollama")
+        monkeypatch.setenv("AI_ALLOW_CLOUD_FALLBACK", "true")
+        monkeypatch.setenv("OPENAI_API_KEY", "sk-cloud-key")
+
+        cloud_calls: list[str] = []
+
+        class _FailingOllama:
+            name = "ollama"
+            default_model = "llama3"
+            supports_streaming = False
+
+            def is_configured(self) -> bool:
+                return True
+
+            def generate(self, request: LLMRequest) -> LLMResponse:
+                raise ConnectionError("Ollama daemon unreachable")
+
+        class _TrackingOpenAI:
+            name = "openai"
+            default_model = "gpt-4o-mini"
+            supports_streaming = False
+
+            def is_configured(self) -> bool:
+                return True
+
+            def generate(self, request: LLMRequest) -> LLMResponse:
+                cloud_calls.append(self.name)
+                return LLMResponse(
+                    content=json.dumps(
+                        {
+                            "is_false_positive": False,
+                            "confidence": 0.92,
+                            "risk_level": "High",
+                            "explanation": "Use parameterized queries.",
+                            "fixed_code": "cursor.execute(sql, (uid,))",
+                            "fix_start_line": 1,
+                            "fix_end_line": 1,
+                        }
+                    ),
+                    provider="openai",
+                    model="gpt-4o-mini",
+                )
+
+        gateway = LLMGateway(
+            [_FailingOllama(), _TrackingOpenAI()],
+            allow_cloud_fallback=True,
+        )
+        analyzer = AIAnalyzer(enabled=True, llm_gateway=gateway)
+        finding = {
+            "type": "SQL_INJECTION",
+            "severity": "High",
+            "line": 1,
+            "start_line": 1,
+            "end_line": 1,
+            "details": "SQL injection",
+            "file": "app.py",
+            "language": "python",
+        }
+
+        with caplog.at_level(logging.WARNING, logger="src"):
+            result = analyzer.analyze_finding(
+                finding,
+                language="python",
+                source_code='cursor.execute("SELECT * FROM u WHERE id=" + uid)\n',
+            )
+
+        assert cloud_calls == ["openai"]
+        assert result.status == "complete"
+        assert result.provider_used == "openai"
+        assert result.fallback_used is True
+        assert "openai" in result.explanation.lower()
+        assert "openai" in caplog.text.lower()
+        summary = analyzer.get_analysis_summary([(finding, result)])
+        assert summary["status"] == "complete"
+        assert summary["providers_used"] == ["openai"]

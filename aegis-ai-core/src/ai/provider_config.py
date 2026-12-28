@@ -22,6 +22,7 @@ from typing import cast
 from dotenv import dotenv_values
 
 KNOWN_PROVIDERS = {"deepseek", "openai", "ollama", "custom"}
+LOCAL_PROVIDERS: frozenset[str] = frozenset({"ollama"})
 
 PROVIDER_DEFAULT_MODELS: dict[str, str] = {
     "deepseek": "deepseek-chat",
@@ -44,6 +45,7 @@ WORKSPACE_DOTENV_ALLOWED_KEYS: frozenset[str] = frozenset(
 _CONFIG_KEYS = {
     "AI_PROVIDER",
     "AI_PROVIDER_FALLBACK_ORDER",
+    "AI_ALLOW_CLOUD_FALLBACK",
     "AI_BASE_URL",
     "AI_API_KEY",
     "AI_MODEL",
@@ -157,6 +159,17 @@ def _collect_config_values() -> dict[str, str]:
     return values
 
 
+def _parse_bool(raw: str | None, *, default: bool = False) -> bool:
+    if raw is None:
+        return default
+    normalized = raw.strip().lower()
+    if normalized in {"1", "true", "yes", "on"}:
+        return True
+    if normalized in {"0", "false", "no", "off", ""}:
+        return False
+    return default
+
+
 @dataclass(frozen=True)
 class AIProviderConfig:
     """Resolved AI provider settings plus source-backed lookup helpers."""
@@ -166,6 +179,7 @@ class AIProviderConfig:
     api_base: str = ""
     model: str = ""
     fallback_order: list[str] = field(default_factory=list)
+    allow_cloud_fallback: bool = False
     values: Mapping[str, str] = field(default_factory=dict, repr=False)
 
     @classmethod
@@ -174,10 +188,17 @@ class AIProviderConfig:
         api_key: str | None = None,
         api_base: str | None = None,
         model: str | None = None,
+        *,
+        allow_cloud_fallback: bool | None = None,
     ) -> AIProviderConfig:
         """Resolve the active provider from explicit args, env, and `.env`."""
         values = _collect_config_values()
         provider = (values.get("AI_PROVIDER") or "").lower().strip()
+        resolved_allow_cloud = (
+            allow_cloud_fallback
+            if allow_cloud_fallback is not None
+            else _parse_bool(values.get("AI_ALLOW_CLOUD_FALLBACK"), default=False)
+        )
 
         def value(name: str, fallback: str | None = None) -> str | None:
             return values.get(name) or fallback
@@ -196,7 +217,12 @@ class AIProviderConfig:
                 api_key=resolved_key,
                 api_base=resolved_base,
                 model=resolved_model,
-                fallback_order=resolve_fallback_order(resolved_provider, values),
+                fallback_order=resolve_fallback_order(
+                    resolved_provider,
+                    values,
+                    allow_cloud_fallback=resolved_allow_cloud,
+                ),
+                allow_cloud_fallback=resolved_allow_cloud,
                 values=values,
             )
 
@@ -262,9 +288,17 @@ class AIProviderConfig:
 def resolve_fallback_order(
     preferred_provider: str,
     values: Mapping[str, str] | None = None,
+    *,
+    allow_cloud_fallback: bool | None = None,
 ) -> list[str]:
-    """Resolve provider fallback order from env/.env or local-first defaults."""
+    """Resolve provider fallback order, blocking local -> cloud fallback unless explicitly allowed."""
     config_values = values if values is not None else _collect_config_values()
+    resolved_allow_cloud = (
+        allow_cloud_fallback
+        if allow_cloud_fallback is not None
+        else _parse_bool(config_values.get("AI_ALLOW_CLOUD_FALLBACK"), default=False)
+    )
+    preferred_normalized = (preferred_provider or "").strip().lower()
     raw_order = config_values.get("AI_PROVIDER_FALLBACK_ORDER", "")
     if raw_order.strip():
         names = [name.strip().lower() for name in raw_order.split(",") if name.strip()]
@@ -272,7 +306,10 @@ def resolve_fallback_order(
         names = ["ollama", "deepseek", "openai", "custom"]
 
     ordered: list[str] = []
-    for name in [preferred_provider, *names]:
-        if name and name not in ordered:
-            ordered.append(name)
+    for name in [preferred_normalized, *names]:
+        if not name or name in ordered:
+            continue
+        if preferred_normalized in LOCAL_PROVIDERS and not resolved_allow_cloud and name not in LOCAL_PROVIDERS:
+            continue
+        ordered.append(name)
     return ordered

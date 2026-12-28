@@ -1397,6 +1397,8 @@ def create_server() -> LanguageServer:
             "start_line": result.fix_start_line or start_line,
             "end_line": result.fix_end_line or end_line,
             "requires_review": result.requires_review,
+            "status": getattr(result, "status", "complete"),
+            "provider_used": getattr(result, "provider_used", None),
         }
 
     # ── O3: aegis/getTaintPath — 返回指定 finding 的完整 taint path ──

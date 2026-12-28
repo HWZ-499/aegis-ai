@@ -99,3 +99,62 @@ def test_openai_compatible_provider_classifies_timeout_error() -> None:
 
     assert isinstance(error, LLMProviderTimeoutError)
     assert error.error_code == "timeout"
+
+
+def test_wp3_ollama_connection_error_does_not_fallback_to_cloud_by_default() -> None:
+    ollama = FakeProvider("ollama", raises=ConnectionError("connection refused"))
+    openai = FakeProvider("openai", content='{"ok": true}')
+    deepseek = FakeProvider("deepseek", content='{"ok": true}')
+    gateway = LLMGateway([ollama, deepseek, openai], fallback_order=["ollama", "deepseek", "openai"])
+
+    try:
+        gateway.generate(
+            LLMRequest(messages=[{"role": "user", "content": "audit"}]),
+            preferred_provider="ollama",
+        )
+    except LLMProviderError:
+        pass
+    else:
+        raise AssertionError("Expected local Ollama failure without cloud fallback by default")
+
+    assert ollama.calls == 1
+    assert deepseek.calls == 0
+    assert openai.calls == 0
+
+
+def test_wp3_ollama_falls_back_to_cloud_only_when_explicitly_enabled(caplog) -> None:
+    import logging
+
+    ollama = FakeProvider("ollama", raises=ConnectionError("connection refused"))
+    openai = FakeProvider("openai", content='{"ok": true}')
+    gateway = LLMGateway(
+        [ollama, openai],
+        fallback_order=["ollama", "openai"],
+        allow_cloud_fallback=True,
+    )
+
+    with caplog.at_level(logging.WARNING, logger="src.ai.llm_gateway"):
+        response = gateway.generate(
+            LLMRequest(messages=[{"role": "user", "content": "audit"}]),
+            preferred_provider="ollama",
+        )
+
+    assert response.provider == "openai"
+    assert ollama.calls == 1
+    assert openai.calls == 1
+    assert "openai" in caplog.text.lower()
+
+
+def test_wp3_cloud_to_cloud_fallback_remains_enabled_by_default() -> None:
+    deepseek = FakeProvider("deepseek", raises=LLMProviderRateLimitError("429"))
+    openai = FakeProvider("openai", content='{"ok": true}')
+    gateway = LLMGateway([deepseek, openai], fallback_order=["deepseek", "openai"])
+
+    response = gateway.generate(
+        LLMRequest(messages=[{"role": "user", "content": "audit"}]),
+        preferred_provider="deepseek",
+    )
+
+    assert response.provider == "openai"
+    assert deepseek.calls == 1
+    assert openai.calls == 1

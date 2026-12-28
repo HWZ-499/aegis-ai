@@ -360,15 +360,27 @@ def main(argv: list[str] | None = None):
                     code_contexts=code_contexts,
                 )
 
-                # 更新发现信息
+                # 更新发现信息（静态结果照常保留，AI 失败时标注 AI 复核未执行）
                 ai_summary = ai_analyzer.get_analysis_summary(ai_results)
                 stats["ai_analysis"] = ai_summary
 
                 if args.verbose:
-                    print(f"✅ AI 分析完成: {ai_summary['true_positives']}/{ai_summary['total_analyzed']} 真阳性")
+                    if ai_summary.get("status") == "failed":
+                        print(f"⚠️ AI 复核未执行（状态: failed，提供商: {ai_analyzer.provider}）")
+                    else:
+                        providers_label = ", ".join(ai_summary.get("providers_used") or [ai_analyzer.provider])
+                        print(
+                            f"✅ AI 分析完成: {ai_summary['true_positives']}/{ai_summary['total_analyzed']} 真阳性"
+                            f"（提供商: {providers_label}）"
+                        )
             else:
+                stats["ai_analysis"] = {
+                    "status": "failed",
+                    "note": "AI 复核未执行",
+                    "ai_enabled": False,
+                }
                 if args.verbose:
-                    print("⚠️ AI 分析未启用（缺少 API 密钥）")
+                    print("⚠️ AI 复核未执行（缺少 API 密钥或未配置）")
 
         # Baseline：先更新再过滤（仅输出新增）
         baseline_path: Path | None = None
