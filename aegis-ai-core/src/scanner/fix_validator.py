@@ -1,7 +1,12 @@
-"""AST-verified code fix validator (WP7 + WP-R).
+"""AST-verified code fix validator (WP7 + WP-R + scope freeze).
 
-Any retained applicable fix must satisfy all 4 invariants:
-  1. Replaces an exact AST node span (no whole-line replacement).
+Frozen auto-apply scope:
+  - Missing exact AST character range (on finding or replacement) -> REJECT (text guidance only).
+  - Multiple findings of the same vulnerability class on the same line -> REJECT (text guidance only).
+  - Multiline target (finding or target range spans multiple lines) -> REJECT (text guidance only).
+
+Any retained applicable fix must also satisfy all 4 invariants:
+  1. Replaces an exact single-line AST node span (no whole-line replacement).
   2. Re-parses with zero syntax errors.
   3. Eliminates the specific selected finding (verified by location & rule config, rejecting if unreproduced).
   4. Introduces zero new findings anywhere in the file (accounting for line shifts outside the edited span).
@@ -449,10 +454,32 @@ def validate_applicable_fix(
 
     before_lines = split_source_lines(source, normalize_cr=(lang == "python"))
     before_line_end_map = _line_ast_end_map(source, lang)
-    # Verify the proposed edit range actually overlaps the selected finding (resolving incomplete spans).
-    target_s_line, target_e_line = _resolved_finding_line_span(finding, before_lines, before_line_end_map)
+
+    # Scope freeze rule 1: The selected finding itself must carry an exact, non-synthetic AST character range.
+    target_s_line, target_e_line = _finding_line_span(finding)
     target_sc, target_ec = _finding_char_span(finding, before_lines)
-    if target_s_line > 0 and not _ranges_overlap(
+    if target_s_line <= 0 or target_sc is None or target_ec is None or finding.get("synthetic_range") is True:
+        return FixValidationResult(
+            applicable=False,
+            rejection_reason="Fix rejected: selected finding lacks an exact AST character range; review text guidance only.",
+        )
+
+    # Scope freeze rule 2: Reject any multiline target (either finding span or replacement target span).
+    if target_e_line > target_s_line or end_line > start_line:
+        return FixValidationResult(
+            applicable=False,
+            rejection_reason="Fix rejected: multiline target is outside auto-apply scope; review text guidance only.",
+        )
+
+    # Verify the selected finding span itself corresponds to a real AST node span.
+    if not _matches_ast_span(source, lang, target_s_line, target_sc, target_e_line, target_ec):
+        return FixValidationResult(
+            applicable=False,
+            rejection_reason="Fix rejected: selected finding range does not match an exact AST node span; review text guidance only.",
+        )
+
+    # Verify the proposed edit range actually overlaps the selected finding.
+    if not _ranges_overlap(
         target_s_line,
         target_sc,
         target_e_line,
@@ -534,6 +561,32 @@ def validate_applicable_fix(
         return FixValidationResult(
             applicable=False,
             rejection_reason="Fix rejected: target finding could not be reproduced under the active rule configuration.",
+        )
+
+    # Scope freeze rule 2 (post-rescan): Reject if the reproduced target finding spans multiple lines.
+    for item in matched_before_targets:
+        cand_s_line, cand_e_line = _resolved_finding_line_span(item, before_lines, before_line_end_map)
+        if cand_e_line > cand_s_line:
+            return FixValidationResult(
+                applicable=False,
+                rejection_reason="Fix rejected: multiline target is outside auto-apply scope; review text guidance only.",
+            )
+
+    # Scope freeze rule 3: Reject when multiple findings of the same vulnerability class exist on the target line.
+    same_line_same_kind = [
+        item
+        for item in before_findings
+        if _finding_matches_target_kind(item, finding)
+        and (
+            _resolved_finding_line_span(item, before_lines, before_line_end_map)[0]
+            <= target_s_line
+            <= _resolved_finding_line_span(item, before_lines, before_line_end_map)[1]
+        )
+    ]
+    if len(same_line_same_kind) > 1:
+        return FixValidationResult(
+            applicable=False,
+            rejection_reason="Fix rejected: multiple findings of the same vulnerability class on the same line; review text guidance only.",
         )
 
     # Confirm the edit range actually overlaps at least one reproduced target finding using its resolved span.

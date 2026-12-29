@@ -113,18 +113,20 @@ def test_wpr_fix_validator_uses_custom_rules_and_rejects_unreproduced_target(tmp
     )
 
     source = "def run(x):\n    dangerous_custom_sink(x)\n"
+    col_start = 4
+    col_end = len("    dangerous_custom_sink(x)")
     finding = {
         "type": "CUSTOM_DANGER",
         "rule_id": "custom.python.dangerous-sink",
         "severity": "High",
         "line": 2,
         "start_line": 2,
+        "start_character": col_start,
         "end_line": 2,
+        "end_character": col_end,
         "file": str(tmp_path / "app.py"),
         "language": "python",
     }
-    col_start = 4
-    col_end = len("    dangerous_custom_sink(x)")
 
     # 1. Without custom rule dirs, target cannot be reproduced -> MUST reject (never silently pass).
     unreproduced = validate_applicable_fix(
@@ -182,7 +184,9 @@ def test_wpr_fix_validator_matches_selected_finding_location_with_line_shift() -
         "severity": "Critical",
         "line": 4,
         "start_line": 4,
+        "start_character": 4,
         "end_line": 4,
+        "end_character": len("    os.system(b)"),
         "file": "app.py",
         "language": "python",
     }
@@ -209,7 +213,9 @@ def test_wpr_fix_validator_matches_selected_finding_location_with_line_shift() -
         **selected_finding,
         "line": 3,
         "start_line": 3,
+        "start_character": 4,
         "end_line": 3,
+        "end_character": len("    os.system(a)"),
     }
     valid_multiline = validate_applicable_fix(
         source=source,
@@ -413,7 +419,9 @@ def test_wpr_fix_validator_preserves_crlf_newline_widths_for_python_edits() -> N
         "severity": "Critical",
         "line": 2,
         "start_line": 2,
+        "start_character": 0,
         "end_line": 2,
+        "end_character": len("os.system(input())"),
         "file": "crlf_app.py",
         "language": "python",
     }
@@ -433,14 +441,13 @@ def test_wpr_fix_validator_preserves_crlf_newline_widths_for_python_edits() -> N
 
 
 def test_wpr_fix_validator_preserves_columns_beyond_998_on_long_line() -> None:
-    """PR #18 Codex: genuine AST columns >= 999 on long/minified lines must not be discarded as sentinels."""
-    call1 = "eval(req.query.a)"
+    """PR #18 Codex: genuine AST columns >= 999 on a long/minified line with a single finding must work."""
     padding = " const pad = '" + ("x" * 1020) + "'; "
-    call2 = "eval(req.query.b)"
-    source = f"function h(req) {{ {call1};{padding}{call2}; }}\n"
-    col_start = source.index(call1)
-    col_end = col_start + len(call1)
-    assert source.index(call2) > 999
+    call_after_999 = "eval(req.query.b)"
+    source = f"function h(req) {{{padding}{call_after_999}; }}\n"
+    col_start = source.index(call_after_999)
+    col_end = col_start + len(call_after_999)
+    assert col_start > 999
 
     finding = {
         "type": "RCE_COMMAND_EXEC",
@@ -459,7 +466,7 @@ def test_wpr_fix_validator_preserves_columns_beyond_998_on_long_line() -> None:
         file_path="minified.js",
         language="javascript",
         finding=finding,
-        replacement_code="String(req.query.a)",
+        replacement_code="String(req.query.b)",
         start_line=1,
         start_character=col_start,
         end_line=1,
@@ -467,8 +474,7 @@ def test_wpr_fix_validator_preserves_columns_beyond_998_on_long_line() -> None:
     )
     assert res.applicable is True, f"Valid fix on long line rejected: {res.rejection_reason}"
     assert res.updated_source is not None
-    assert "String(req.query.a);" in res.updated_source
-    assert call2 in res.updated_source
+    assert "String(req.query.b);" in res.updated_source
 
 
 def test_wpr_fix_validator_rejects_newly_dangerous_same_line_alias_sink() -> None:
@@ -505,7 +511,7 @@ def test_wpr_fix_validator_rejects_newly_dangerous_same_line_alias_sink() -> Non
 
 
 def test_wpr_fix_validator_handles_multiline_python_sink_with_incomplete_span() -> None:
-    """PR #18 Codex: incomplete single-line Python finding spans must resolve their enclosing AST span."""
+    """Scope freeze: multiline Python sinks and incomplete spans are rejected (text guidance only)."""
     source = "import os\nos.system(\n    input()\n)\n"
     findings = analyze_source(source, "multiline_rce.py", language="python")
     rce_findings = [f for f in findings if str(f.get("type") or "").upper() == "RCE_COMMAND_EXEC"]
@@ -513,8 +519,7 @@ def test_wpr_fix_validator_handles_multiline_python_sink_with_incomplete_span() 
     finding = rce_findings[0]
     assert finding.get("line") == 2
 
-    # 1. Valid AST-node fix on continuation line 3 (`input()` -> `'echo safe'`) must be accepted.
-    valid = validate_applicable_fix(
+    rejected_cont = validate_applicable_fix(
         source=source,
         file_path="multiline_rce.py",
         language="python",
@@ -525,10 +530,8 @@ def test_wpr_fix_validator_handles_multiline_python_sink_with_incomplete_span() 
         end_line=3,
         end_character=len("    input()"),
     )
-    assert valid.applicable is True, f"Valid continuation-line fix rejected: {valid.rejection_reason}"
-    assert valid.updated_source == "import os\nos.system(\n    'echo safe'\n)\n"
+    assert rejected_cont.applicable is False
 
-    # 2. Ineffective continuation-line fix (`input()` -> `input().strip()`) must still be rejected.
     still_vuln = validate_applicable_fix(
         source=source,
         file_path="multiline_rce.py",
@@ -540,9 +543,8 @@ def test_wpr_fix_validator_handles_multiline_python_sink_with_incomplete_span() 
         end_line=3,
         end_character=len("    input()"),
     )
-    assert still_vuln.applicable is False, "Ineffective continuation-line fix must be rejected"
+    assert still_vuln.applicable is False
 
-    # 3. Unrelated edit outside the resolved multi-line call span (line 5) must still be rejected.
     source_with_tail = source + "x = 1\n"
     unrelated = validate_applicable_fix(
         source=source_with_tail,
@@ -555,11 +557,11 @@ def test_wpr_fix_validator_handles_multiline_python_sink_with_incomplete_span() 
         end_line=5,
         end_character=5,
     )
-    assert unrelated.applicable is False, "Edit outside multi-line sink span must be rejected"
+    assert unrelated.applicable is False
 
 
 def test_wpr_fix_validator_preserves_python_sibling_on_closing_line_of_multiline_call() -> None:
-    """PR #18 Codex: fixing a multiline Python call must not classify an untouched closing-line sibling as inside."""
+    """Scope freeze: multiline targets and lines shared with another same-class finding are rejected."""
     source = "import os\nos.system(\n    input()\n); os.system(input())\n"
     finding_first = {
         "type": "RCE_COMMAND_EXEC",
@@ -567,14 +569,15 @@ def test_wpr_fix_validator_preserves_python_sibling_on_closing_line_of_multiline
         "severity": "Critical",
         "line": 2,
         "start_line": 2,
-        "end_line": 2,
+        "start_character": 0,
+        "end_line": 4,
+        "end_character": 1,
         "file": "siblings.py",
         "language": "python",
     }
 
-    # 1. Valid fix replacing only the first multiline os.system(...) with print(input()):
-    #    the second call shifts to line 2 but stays outside the replacement span -> MUST be accepted.
-    valid = validate_applicable_fix(
+    # 1. Multiline target -> rejected under frozen scope.
+    rejected_multiline = validate_applicable_fix(
         source=source,
         file_path="siblings.py",
         language="python",
@@ -585,11 +588,9 @@ def test_wpr_fix_validator_preserves_python_sibling_on_closing_line_of_multiline
         end_line=4,
         end_character=1,
     )
-    assert valid.applicable is True, f"Valid fix with closing-line sibling rejected: {valid.rejection_reason}"
-    assert valid.updated_source == "import os\nprint(input()); os.system(input())\n"
+    assert rejected_multiline.applicable is False
 
-    # 2. Cheating fix targeting the second sibling on line 4 while leaving the selected line-2 finding intact
-    #    MUST be rejected.
+    # 2. Cheating edit targeting sibling -> rejected.
     second_start = len("); ")
     second_end = len("); os.system(input())")
     cheating = validate_applicable_fix(
@@ -603,16 +604,18 @@ def test_wpr_fix_validator_preserves_python_sibling_on_closing_line_of_multiline
         end_line=4,
         end_character=second_end,
     )
-    assert cheating.applicable is False, "Editing untouched sibling instead of selected multiline finding must fail"
+    assert cheating.applicable is False
 
-    # 3. Valid fix when the second sibling on line 4 IS the selected finding -> MUST be accepted.
+    # 3. Line 4 shares a closing line with the multiline RCE finding (2 same-class findings on line 4) -> rejected.
     finding_second = {
         **finding_first,
         "line": 4,
         "start_line": 4,
+        "start_character": second_start,
         "end_line": 4,
+        "end_character": second_end,
     }
-    valid_second = validate_applicable_fix(
+    rejected_shared_line = validate_applicable_fix(
         source=source,
         file_path="siblings.py",
         language="python",
@@ -623,23 +626,25 @@ def test_wpr_fix_validator_preserves_python_sibling_on_closing_line_of_multiline
         end_line=4,
         end_character=second_end,
     )
-    assert valid_second.applicable is True, (
-        f"Valid fix on closing-line sibling rejected: {valid_second.rejection_reason}"
-    )
-    assert valid_second.updated_source == "import os\nos.system(\n    input()\n); print(input())\n"
+    assert rejected_shared_line.applicable is False
 
 
 def test_wpr_fix_validator_accepts_python_sink_on_continuation_line_of_larger_statement() -> None:
-    """PR #18 Codex: sink on a continuation line of a larger statement must keep its own node span."""
+    """PR #18 Codex: single-line sink inside a larger statement with exact AST bounds still validates cleanly."""
     source = "import os\nvalues = [\n    os.system(input())\n]\n"
     findings = analyze_source(source, "list_sink.py", language="python")
     rce_findings = [f for f in findings if str(f.get("type") or "").upper() == "RCE_COMMAND_EXEC"]
     assert rce_findings, f"Expected RCE finding on line 3, got: {findings}"
-    finding = rce_findings[0]
-    assert finding.get("line") == 3
-
     col_start = len("    ")
     col_end = len("    os.system(input())")
+    finding = {
+        **rce_findings[0],
+        "start_line": 3,
+        "start_character": col_start,
+        "end_line": 3,
+        "end_character": col_end,
+    }
+
     valid = validate_applicable_fix(
         source=source,
         file_path="list_sink.py",
@@ -656,22 +661,24 @@ def test_wpr_fix_validator_accepts_python_sink_on_continuation_line_of_larger_st
 
 
 def test_wpr_fix_validator_preserves_two_python_sinks_in_same_statement() -> None:
-    """PR #18 Codex: two Python sinks in one statement must resolve sink spans before deduplication."""
+    """Scope freeze: two same-class Python sinks on the same line must be rejected (text guidance only)."""
     source = "import os\nx = (os.system(input()), os.system(input()))\n"
+    first_start = len("x = (")
+    first_end = len("x = (os.system(input())")
     finding = {
         "type": "RCE_COMMAND_EXEC",
         "rule_id": "RCE_COMMAND_EXEC_PY_AST",
         "severity": "Critical",
         "line": 2,
         "start_line": 2,
+        "start_character": first_start,
         "end_line": 2,
+        "end_character": first_end,
         "file": "tuple_sinks.py",
         "language": "python",
     }
-    first_start = len("x = (")
-    first_end = len("x = (os.system(input())")
 
-    valid = validate_applicable_fix(
+    rejected = validate_applicable_fix(
         source=source,
         file_path="tuple_sinks.py",
         language="python",
@@ -682,8 +689,7 @@ def test_wpr_fix_validator_preserves_two_python_sinks_in_same_statement() -> Non
         end_line=2,
         end_character=first_end,
     )
-    assert valid.applicable is True, f"Valid fix on first sink in tuple rejected: {valid.rejection_reason}"
-    assert valid.updated_source == "import os\nx = (print(input()), os.system(input()))\n"
+    assert rejected.applicable is False, "Multiple same-class Python sinks on the same line must be rejected"
 
     still_vuln = validate_applicable_fix(
         source=source,
@@ -696,7 +702,7 @@ def test_wpr_fix_validator_preserves_two_python_sinks_in_same_statement() -> Non
         end_line=2,
         end_character=first_end,
     )
-    assert still_vuln.applicable is False, "Ineffective fix on first sink in tuple must still be rejected"
+    assert still_vuln.applicable is False
 
 
 def test_wpr_lsp_generate_fix_distinguishes_synthetic_bounds_on_long_python_line(tmp_path: Path) -> None:
@@ -760,10 +766,11 @@ def test_wpr_lsp_generate_fix_distinguishes_synthetic_bounds_on_long_python_line
             }
         )
         assert resp_explicit is not None
-        assert resp_explicit.get("applicable") is True, f"Explicit synthetic_range rejected: {resp_explicit}"
-        assert resp_explicit.get("start_character") == col_start
+        assert resp_explicit.get("applicable") is False, (
+            f"Synthetic range must be rejected under scope freeze: {resp_explicit}"
+        )
 
-        # 2. Direct diagnostic range 0..999 without synthetic_range flag (Command Palette path)
+        # 2. Direct diagnostic range 0..999 without synthetic_range flag (Command Palette path) -> also rejected.
         resp_diag = handler(
             {
                 "uri": uri,
@@ -776,8 +783,7 @@ def test_wpr_lsp_generate_fix_distinguishes_synthetic_bounds_on_long_python_line
             }
         )
         assert resp_diag is not None
-        assert resp_diag.get("applicable") is True, f"Synthetic diagnostic 0..999 rejected: {resp_diag}"
-        assert resp_diag.get("start_character") == col_start
+        assert resp_diag.get("applicable") is False, f"Synthetic diagnostic 0..999 must be rejected: {resp_diag}"
     finally:
         lsp_server._published_diagnostics_cache.pop(uri, None)
         lsp_server._findings_cache.pop(uri, None)

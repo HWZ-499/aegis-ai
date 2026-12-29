@@ -108,11 +108,17 @@ def test_wp7_validate_applicable_fix_enforces_all_four_invariants() -> None:
     from src.scanner.fix_validator import validate_applicable_fix
 
     source = "import os\ndef run(user_input):\n    safe_marker = 1; os.system(user_input)\n    return safe_marker\n"
+    col_start = len("    safe_marker = 1; ")
+    col_end = len("    safe_marker = 1; os.system(user_input)")
     finding = {
         "type": "RCE_COMMAND_EXEC",
         "rule_id": "RCE_COMMAND_EXEC_PY_AST",
         "severity": "Critical",
         "line": 3,
+        "start_line": 3,
+        "start_character": col_start,
+        "end_line": 3,
+        "end_character": col_end,
         "file": "app.py",
         "language": "python",
     }
@@ -134,8 +140,6 @@ def test_wp7_validate_applicable_fix_enforces_all_four_invariants() -> None:
     assert whole_line_res.rejection_reason
 
     # 2. Replacement introducing syntax error must be rejected.
-    col_start = len("    safe_marker = 1; ")
-    col_end = len("    safe_marker = 1; os.system(user_input)")
     syntax_err_res = validate_applicable_fix(
         source=source,
         file_path="app.py",
