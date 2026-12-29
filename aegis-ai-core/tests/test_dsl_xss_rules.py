@@ -114,8 +114,9 @@ def test_wp10a_python_marksafe_dsl_keeps_direct_user_input() -> None:
         "    a = mark_safe(request.GET['name'])\n"
         "    b = mark_safe(request.POST['bio'])\n"
         "    c = mark_safe(user_input)\n"
-        "    return a, b, c\n"
+        "    d = mark_safe(format_html(request.GET['html'],request.GET['name']))\n"
+        "    return a, b, c, d\n"
     )
     findings = match_source(rule, vuln_source, Path("app/views.py"))
     xss_lines = {f.get("line") for f in findings if f.get("type") == "XSS_RISK"}
-    assert xss_lines == {2, 3, 4}, f"Expected detections on lines 2, 3, 4, got: {findings}"
+    assert xss_lines == {2, 3, 4, 5}, f"Expected detections on lines 2, 3, 4, 5, got: {findings}"

@@ -8,7 +8,7 @@ patterns:
     metavariables:
       EXPR:
         regex: '(?i)(?:\b(?:request|req)\.(?:GET|POST|args|form|values|json|data|cookies|headers|params|query_params|body)\b|\b(?:user_?input|raw_?html|untrusted_?\w*)\b|\binput\s*\()'
-        not_regex: '(?i)^(?:(?:html|django\.utils\.html)\.)?(?:escape|conditional_escape|format_html)\((?:[^()]+|\([^()]*\))*\)$'
+        not_regex: '(?i)^(?:(?:html|django\.utils\.html)\.)?(?:escape|conditional_escape)\((?:[^()]+|\([^()]*\))*\)$'
     where:
       file_not_regex: "(?i)test|fixture"
 tests:
