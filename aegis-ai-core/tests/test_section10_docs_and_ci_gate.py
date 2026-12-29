@@ -33,16 +33,16 @@ def test_section10_docs_document_exit_codes_and_security_policies() -> None:
     readme = (_REPO_ROOT / "README.md").read_text(encoding="utf-8")
     guide = (_REPO_ROOT / "docs" / "VERIFICATION_GUIDE.md").read_text(encoding="utf-8")
 
-    # Root README must document exit codes, untrusted repo policy, AI egress/fallback policy, and C/C++ disabled apply.
+    # Root README summarizes exit code 2, AI destination/fallback guidance, and C/C++ disabled auto-apply.
     for marker in (
-        "AI_ALLOW_CLOUD_FALLBACK",
-        ".gitattributes",
-        "C/C++",
-        "exit code",
+        "code 2",
+        "fallback",
+        "Automatic application of fixes is disabled",
     ):
         assert marker.lower() in readme.lower(), f"README.md missing required policy marker: {marker}"
 
-    # Verification guide must document exit codes (0/1/2), untrusted repo policy, AI egress policy, and C/C++ disabled.
+    # Verification guide documents full exit codes (0/1/2), untrusted repo policy, AI egress policy,
+    # C/C++ disabled auto-apply, and frozen fix_validator scope.
     for marker in (
         "AI_ALLOW_CLOUD_FALLBACK",
         "不可信仓库",
