@@ -76,3 +76,46 @@ function showProfile(req, res) {
 
     xss_lines = {finding.get("line") for finding in findings if finding.get("type") == "XSS_RISK"}
     assert xss_lines == {3, 4}
+
+
+def _load_python_marksafe_rule() -> DslRule:
+    rules = [
+        rule
+        for rule in load_rules_from_directory(DSL_RULES_DIR)
+        if rule.language == "python" and rule.id == "dsl.python.xss-marksafe"
+    ]
+    assert len(rules) == 1
+    return rules[0]
+
+
+def test_wp10a_python_marksafe_dsl_skips_internal_variables_defs_and_escaped_input() -> None:
+    """WP10a: dsl.python.xss-marksafe must not flag def mark_safe, internal variables, or escaped input."""
+    rule = _load_python_marksafe_rule()
+    safe_source = (
+        "def mark_safe(s):\n"
+        "    return s\n\n"
+        "def render_widget(self, contents, value):\n"
+        "    a = mark_safe(contents)\n"
+        "    b = mark_safe(self.field.errors.as_ul())\n"
+        "    c = mark_safe(value)\n"
+        "    d = mark_safe(escape(request.GET['name']))\n"
+        "    e = mark_safe(html.escape(request.POST['bio']))\n"
+        "    return a, b, c, d, e\n"
+    )
+    findings = match_source(rule, safe_source, Path("django/forms/boundfield.py"))
+    assert findings == [], f"Expected 0 FPs for internal/escaped mark_safe calls, got: {findings}"
+
+
+def test_wp10a_python_marksafe_dsl_keeps_direct_user_input() -> None:
+    """WP10a: dsl.python.xss-marksafe must still detect direct user-controlled inputs."""
+    rule = _load_python_marksafe_rule()
+    vuln_source = (
+        "def view(request, user_input):\n"
+        "    a = mark_safe(request.GET['name'])\n"
+        "    b = mark_safe(request.POST['bio'])\n"
+        "    c = mark_safe(user_input)\n"
+        "    return a, b, c\n"
+    )
+    findings = match_source(rule, vuln_source, Path("app/views.py"))
+    xss_lines = {f.get("line") for f in findings if f.get("type") == "XSS_RISK"}
+    assert xss_lines == {2, 3, 4}, f"Expected detections on lines 2, 3, 4, got: {findings}"
