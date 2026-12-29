@@ -193,10 +193,11 @@ jobs:
             tests/test_changes_scanner.py \
             tests/test_wheel_dsl_rules.py \
             tests/test_wp7_safe_fixes.py \
+            tests/test_fix_validator_scope_freeze.py \
             tests/test_wp8_multibyte_incremental.py \
             tests/test_wp_r_rework.py \
             tests/test_section10_docs_and_ci_gate.py \
-            -k "wp1 or wp2 or wp3 or wp4 or wp5 or wp6 or wp7 or wp8 or wpr or section10" \
+            -k "wp1 or wp2 or wp3 or wp4 or wp5 or wp6 or wp7 or wp8 or wpr or section10 or scope_freeze or fix_validator_rejects" \
             -v
 
       - name: Upload coverage to Codecov

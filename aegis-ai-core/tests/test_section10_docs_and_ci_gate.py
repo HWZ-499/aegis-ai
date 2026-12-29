@@ -48,6 +48,9 @@ def test_section10_docs_document_exit_codes_and_security_policies() -> None:
         "不可信仓库",
         "退出码",
         "C/C++",
+        "范围冻结",
+        "同一行有多个同类发现",
+        "目标跨行",
     ):
         assert marker in guide, f"docs/VERIFICATION_GUIDE.md missing required policy marker: {marker}"
 
